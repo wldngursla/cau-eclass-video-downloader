@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "중앙대 e-Class 영상 저장",
+  "description": "중앙대 e-Class에서 다운로드가 허용된 강의의 원본 MP4를 저장합니다.",
+  "version": "1.0.0",
+  "minimum_chrome_version": "120",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAph0lNsLcuB4Ks7ZqkWhkwWUV6ZJnqpS5n0Ego/+Hld4nxUiCAS3Z/YuKYnS7pZ6Ie6jOxErrxgGDnSw/jylI+6Dg+2rG0WtCY5uk66ZGeZmOfvVhvzcVw4zUUMaRG9LBa3d4Nn1E3KRtroYXM2ZG1T/kMoMpIxgidsw9szC6Qk7g6Oj7LDU1le6f0TrVz2CL2bcpqcZrULeL0N9XNlppEqSxsvHwXfCyb4qkjNltOJPF1thiZLcBt8v5dfnOyMlS5uKtAf4AmVql00CrS2bHIKcoFy2pEjcGKPE3IHzH1ELMUNwqLwoUHq0wP395Lcm2X6/dVe/EuaVBq0FXpBkO9QIDAQAB",
+  "permissions": ["webRequest", "webNavigation", "storage", "nativeMessaging"],
+  "host_permissions": ["https://*.cau.ac.kr/*"],
+  "optional_host_permissions": ["https://*/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_popup": "popup.html", "default_title": "e-Class 영상 저장" },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "content_scripts": [{
+    "matches": ["https://eclass.cau.ac.kr/*", "https://eclass2.cau.ac.kr/*", "https://eclass3.cau.ac.kr/*", "https://ocs.cau.ac.kr/*"],
+    "js": ["metadata.js", "content.js"],
+    "all_frames": true,
+    "match_origin_as_fallback": true,
+    "run_at": "document_idle"
+  }]
+}

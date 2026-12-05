@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>e-Class 영상 저장</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body class="popup">
+  <header class="top">
+    <div class="brand"><span class="mark" aria-hidden="true">↓</span><h1>e-Class 영상 저장</h1></div>
+    <button id="settings" class="plain" type="button">설정</button>
+  </header>
+  <main>
+    <section class="lecture" aria-label="현재 강의">
+      <div id="detection" class="signal" data-status="waiting">확인 중</div>
+      <p id="course" class="course">과목 확인 중</p>
+      <h2 id="title">강의 확인 중</h2>
+      <p id="hint" class="muted">현재 탭에서 영상 요청을 확인하고 있습니다.</p>
+    </section>
+    <dl class="details">
+      <dt>영상 용량</dt><dd id="size">—</dd>
+      <dt>저장 경로</dt><dd id="folder">—</dd>
+      <dt id="courseFolderLabel" hidden>과목 폴더</dt><dd id="courseFolder" hidden></dd>
+    </dl>
+    <p id="message" class="message" role="status" hidden></p>
+    <div class="actions">
+      <button id="download" class="primary" type="button" disabled>다운로드</button>
+      <button id="open" class="secondary" type="button">저장 폴더 열기</button>
+    </div>
+    <section id="transfers" class="transfers" aria-labelledby="transfersTitle" hidden>
+      <h2 id="transfersTitle">다운로드 내역</h2>
+      <div id="jobs"></div>
+    </section>
+  </main>
+</body>
+</html>
