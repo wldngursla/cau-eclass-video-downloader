@@ -1,11 +1,12 @@
 export const defaults = {
   folder: "", folderMode: "default", courseFolders: true, weekFolders: true, stripSection: true, duplicates: "confirm",
   filterVideos: true, minimumSeconds: 5, minimumMegabytes: 1, excludeLoading: true, showFiltered: false, autoRecommend: true,
-  maxConcurrent: 4, inlineButton: false, mediaHosts: [],
+  maxConcurrent: 4, inlineButton: false, mediaHosts: [], debug: false,
 };
 export const defaultFolder = "%USERPROFILE%\\Videos";
 export const megabyte = 1_000_000;
 const siteHosts = new Set(["eclass.cau.ac.kr", "eclass2.cau.ac.kr", "eclass3.cau.ac.kr", "ocs.cau.ac.kr"]);
+export const defaultMediaHosts = ["cau-cms-object.cdn.gov-ntruss.com"];
 
 export function validNumber(value, minimum, maximum) {
   return typeof value === "number" && Number.isFinite(value) && value >= minimum && value <= maximum;
@@ -42,9 +43,13 @@ export function isSite(value) {
   return siteHosts.has(secureUrl(value)?.hostname);
 }
 
-export function isMediaHost(value, hosts) {
+export function isDefaultMediaHost(host) {
+  return Boolean(host && (host.endsWith(".cau.ac.kr") || defaultMediaHosts.includes(host)));
+}
+
+export function isMediaHost(value, hosts = []) {
   const url = secureUrl(value);
-  return Boolean(url && (url.hostname.endsWith(".cau.ac.kr") || hosts.includes(url.hostname)));
+  return Boolean(url && (isDefaultMediaHost(url.hostname) || hosts.includes(url.hostname)));
 }
 
 export function pageKey(value) {
@@ -75,25 +80,38 @@ export function loadingName(name) {
   return /^(?:pre[-_ ]?load(?:er|ing)?|loading(?:[-_ ]?(?:screen|video|clip))?|buffering|spinner)(?:[-_. ]\d+)?\.mp4$/i.test(name);
 }
 
-export function readMedia(details) {
-  if (details.method !== "GET" || ![200, 206].includes(details.statusCode)) return null;
+export function inspectMedia(details) {
   const url = secureUrl(details.url);
-  if (!url || url.href.length > 12000) return null;
+  if (!url || url.href.length > 12000) return {};
   let path = url.pathname.split("/").pop();
-  try { path = decodeURIComponent(path); } catch { return null; }
+  try { path = decodeURIComponent(path); } catch { /* keep the browser's encoded path */ }
   const headers = Object.fromEntries((details.responseHeaders ?? []).map(({ name, value }) => [name.toLowerCase(), value]));
   const name = filename(path, headers["content-disposition"]);
   const type = headers["content-type"]?.split(";")[0].trim().toLowerCase();
-  if (!["video/mp4", "application/mp4"].includes(type) &&
-      !((/\.mp4$/i.test(path) || /\.mp4$/i.test(name)) && (!type || type === "application/octet-stream" || type === "binary/octet-stream"))) return null;
+  const mp4Name = /\.mp4$/i.test(path) || /\.mp4$/i.test(name);
+  const mediaType = ["video/mp4", "application/mp4"].includes(type);
+  const mp4Type = mediaType || (mp4Name && (!type || type === "application/octet-stream" || type === "binary/octet-stream"));
   const range = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec((headers["content-range"] ?? "").trim());
   const rangeSize = range && Number(range[1]) <= Number(range[2]) && Number(range[2]) < Number(range[3]) ? bytes(range[3]) : 0;
   const encoding = headers["content-encoding"]?.trim().toLowerCase();
-  const size = details.statusCode === 206 ? rangeSize : (!encoding || encoding === "identity" ? bytes(headers["content-length"]) : 0);
+  const fullSize = !encoding || encoding === "identity" ? bytes(headers["content-length"]) : 0;
+  const size = details.statusCode === 206 ? rangeSize : (details.statusCode === 200 ? fullSize : 0);
   url.hash = "";
-  return { url: url.href, name: name || "원본 파일명 확인 불가", size, loading: loadingName(name) || loadingName(path),
-    screen: /^screen\.mp4$/i.test(path) || /^screen\.mp4$/i.test(name), frameId: details.frameId,
-    documentId: details.documentId, time: details.timeStamp };
+  const reason = ![200, 206].includes(details.statusCode) ? "http" : (!mp4Type ? "notMp4" : "");
+  return { url: url.href, host: url.hostname, name, size, type, reason, mp4Name, relevant: mp4Name || mediaType || details.type === "media",
+    loading: loadingName(name) || loadingName(path), screen: /^screen\.mp4$/i.test(path) || /^screen\.mp4$/i.test(name) };
+}
+
+export function readMedia(details, inspected = inspectMedia(details)) {
+  if (details.method !== "GET" || !inspected.url || inspected.reason) return null;
+  const { url, name, size, loading, screen } = inspected;
+  return { url, name: name || "원본 파일명 확인 불가", size, loading, screen, time: details.timeStamp };
+}
+
+export function diagnosticName(name = "") {
+  const clean = name.split(/[?#;]|%(?:3f|23|3b)/i, 1)[0].replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  // A signed URL can also put an opaque credential in a filename segment.
+  return clean.replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+|[a-z\d_-]{32,}/gi, "[가림]").slice(0, 120);
 }
 
 export function rankCandidate(candidate, lectureDuration) {

@@ -194,6 +194,27 @@ function updatePreview(force) {
   }).catch(() => { if (previewKey === key) folder.textContent = "확인 불가"; });
 }
 
+const debugReason = {
+  registered: "후보 등록 성공", host: "승인된 영상 서버가 아님", permission: "Chrome 사이트 접근 권한 없음",
+  frame: "활성 플레이어의 문서 ID를 확인할 수 없음", origin: "플레이어 또는 요청 출처가 승인된 범위에 없음",
+  navigation: "이전 강의에서 시작했거나 탐색 시점이 확인되지 않은 요청", http: "성공한 영상 응답이 아님",
+  notMp4: "MP4 응답이 아님", network: "응답 본문을 받기 전에 요청 종료", metadata: "플레이어 메타데이터 대기 중",
+};
+const filterLabel = { duration: "재생 시간", size: "파일 용량", loading: "로딩 영상" };
+
+function renderDebug(rows) {
+  element("debugPanel").hidden = !rows;
+  if (!rows) { element("debugOutput").textContent = ""; return; }
+  element("debugOutput").textContent = rows.map(row => [
+    `${row.name || "파일명 확인 불가"} · ${row.host}`,
+    `네트워크 요청 ${row.network ? "관측" : "미관측 (플레이어 소스 확인)"} · HTTP ${row.status || "확인 불가"} · Content-Type ${row.type || "확인 불가"}`,
+    `전체 용량 ${row.size ? byteLabel(row.size) : "확인 불가"} · 영상 재생 시간 ${clockLabel(row.duration)}`,
+    `접근 권한 ${row.permission === "granted" ? "있음" : "없음"} · 디스크 캐시 ${row.cached === true ? "사용" : row.cached === false ? "미사용" : "확인 불가"}`,
+    row.outcome === "registered" ? debugReason.registered : `후보 등록 안 됨 · ${debugReason[row.outcome]}`,
+    `필터링 ${row.filters ? (row.filters.map(reason => filterLabel[reason]).join(", ") || "없음") : "미평가"}${row.blocked ? " · 다운로드 제한" : ""}`,
+  ].join("\n")).join("\n\n") || "이 강의에서 기록한 영상 응답이나 플레이어 소스가 없습니다.";
+}
+
 async function refresh(force = false) {
   if (reading) { refreshQueued ||= force; return; }
   reading = true;
@@ -202,6 +223,7 @@ async function refresh(force = false) {
     if (!next || next.error) throw new Error();
     if (next.scope !== view?.scope || next.filteredDefault !== view?.filteredDefault) filteredOverride = undefined;
     view = next;
+    renderDebug(view.debug);
     const visibleCount = renderCandidates();
     const selected = view.candidates.find(item => item.ticket === view.selected);
     const badge = element("detection");
@@ -259,6 +281,12 @@ buttons.start.addEventListener("click", async () => {
 buttons.open.addEventListener("click", () => action(buttons.open, "openFolder"));
 element("settings").addEventListener("click", () => chrome.runtime.openOptionsPage());
 element("refresh").addEventListener("click", () => refresh(true));
+element("copyDebug").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(element("debugOutput").textContent);
+    show("디버그 정보를 복사했습니다.");
+  } catch { show("디버그 정보를 복사하지 못했습니다.", true); }
+});
 element("showFiltered").addEventListener("change", event => { filteredOverride = event.target.checked; renderCandidates(); });
 chrome.storage.onChanged.addListener((changes, area) => { if (area === "local" && changes.settings) refresh(true); });
 send("ping").then(value => { actualDefault = value?.folder; }).catch(() => {});

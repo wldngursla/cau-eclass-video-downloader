@@ -1,5 +1,5 @@
-import { courseLabel, filterReasons, framePage, isMediaHost, isSite, lectureInfo, normalizeSettings,
-  pageKey, rankCandidate, readMedia, recommend, secureUrl } from "./model.js";
+import { courseLabel, defaultMediaHosts, diagnosticName, filterReasons, framePage, inspectMedia, isMediaHost, isSite,
+  lectureInfo, normalizeSettings, pageKey, rankCandidate, readMedia, recommend, secureUrl } from "./model.js";
 
 const HOST = "com.cau.eclass_downloader";
 const tabStorage = id => `tab:${id}`;
@@ -25,6 +25,16 @@ async function settings() {
 
 chrome.runtime.onInstalled.addListener(({ reason }) => {
   if (reason === "update") event(async () => chrome.storage.local.set({ settings: await settings() }));
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes.settings?.oldValue?.debug || changes.settings.newValue?.debug) return;
+  event(async () => {
+    const states = await chrome.storage.session.get(null);
+    const updated = Object.fromEntries(Object.entries(states).filter(([key, value]) => key.startsWith("tab:") && value.diagnostics?.length)
+      .map(([key, value]) => [key, { ...value, diagnostics: [] }]));
+    if (Object.keys(updated).length) await chrome.storage.session.set(updated);
+  });
 });
 
 async function activeTab() {
@@ -55,7 +65,7 @@ function emptyState(root, previous) {
   }
   return { scope: crypto.randomUUID(), documentId: root.documentId, page: pageKey(root.url), manual: null,
     fallbackTitle: `강의 영상 ${new Date().toLocaleString("sv-SE").replaceAll(":", "-")}`,
-    metadata: {}, media: {}, parents: {}, changed: {}, retired: previous?.retired ?? {} };
+    metadata: {}, media: {}, parents: {}, changed: {}, retired: previous?.retired ?? {}, denied: {}, diagnostics: [] };
 }
 
 const saveState = (id, state) => chrome.storage.session.set({ [tabStorage(id)]: state });
@@ -128,53 +138,106 @@ chrome.webNavigation.onReferenceFragmentUpdated.addListener(details => navigate(
 
 const mediaFilter = { urls: ["https://*/*"], types: ["media", "xmlhttprequest", "other"] };
 chrome.webRequest.onBeforeRequest.addListener(details => {
-  if (details.tabId < 0 || details.method !== "GET" || details.documentLifecycle !== "active") return;
+  if (details.tabId < 0 || details.method !== "GET" || (details.documentLifecycle && details.documentLifecycle !== "active")) return;
   if (requests.has(details.requestId)) return; // Keep the original tab and time across redirects.
-  requests.set(details.requestId, { time: details.timeStamp, url: details.url, active: activeTab().then(tab => tab?.id).catch(() => null) });
+  const documentId = details.documentId || frameInfo(details.tabId, details.frameId).then(frame => frame?.documentId);
+  requests.set(details.requestId, { time: details.timeStamp, url: details.url, frameId: details.frameId, documentId,
+    active: activeTab().then(tab => tab?.id).catch(() => null) });
   if (requests.size > 1024) requests.delete(requests.keys().next().value);
 }, mediaFilter);
 
-chrome.webRequest.onHeadersReceived.addListener(details => {
-  if (details.tabId < 0 || details.documentLifecycle !== "active") return;
+function logDetection(state, config, media, outcome, fields = {}) {
+  if (!config.debug) return false;
+  const item = { host: media.host, name: diagnosticName(media.name), type: /^[\w.+-]+\/[\w.+-]+$/.test(media.type) ? media.type : "",
+    size: media.size || 0, outcome, ...fields };
+  const key = JSON.stringify(item);
+  const items = (state.diagnostics ?? []).filter(row => JSON.stringify(row) !== key);
+  state.diagnostics = [item, ...items].slice(0, 32);
+  return true;
+}
+
+function retiredMedia(state, source, url) {
+  const retired = state.retired[source.frameId];
+  return retired?.documentId === source.documentId && retired.urls.some(item => item === url || item === source.alias);
+}
+
+function addMedia(state, media, source, fromResponse) {
+  const { url, name, size, loading, screen, time } = media;
+  const previous = Object.values(state.media).find(item => item.url === url || (source.alias &&
+    (((!item.fromResponse && item.url === source.alias) || item.sources[source.frameId]?.alias === source.alias) &&
+      item.loading === loading && item.name.toLowerCase() === name.toLowerCase() && (!size || !item.size || item.size === size))));
+  if (previous?.fromResponse && !fromResponse) return { ticket: previous.ticket, changed: false };
+  const old = previous?.sources[source.frameId];
+  if (previous?.url === url && (previous.size === size || !size) && old?.documentId === source.documentId &&
+      old.framePage === source.framePage && old.alias === source.alias && Boolean(previous.fromResponse) === fromResponse) {
+    return { ticket: previous.ticket, changed: false };
+  }
+  const ticket = previous?.ticket ?? crypto.randomUUID();
+  state.media[ticket] = { ticket, url, name, size: size || previous?.size || 0, loading, screen, fromResponse,
+    time: previous?.time ?? time, sources: { ...previous?.sources, [source.frameId]: source } };
+  return { ticket, changed: true };
+}
+
+function watchResponse(details, failed = false) {
+  if (details.tabId < 0 || details.method !== "GET") return;
   const request = requests.get(details.requestId);
-  if (![301, 302, 303, 307, 308].includes(details.statusCode)) requests.delete(details.requestId);
-  const media = readMedia(details);
-  if (!media) return;
+  if (failed && requests.delete(details.requestId) && request.responded) return;
+  const inspected = inspectMedia(details);
+  if (!inspected.relevant) return;
+  if (request) request.responded = true;
   const activeAtResponse = request ? null : activeTab().catch(() => null);
   event(async () => {
     const activeId = request ? await request.active : (await activeAtResponse)?.id;
     if (activeId !== details.tabId) return;
     const config = await settings();
-    if (!isMediaHost(details.url, config.mediaHosts) ||
-        !(isSite(details.initiator) || isMediaHost(details.initiator, config.mediaHosts))) return;
     const tab = await chrome.tabs.get(details.tabId).catch(() => null);
     const state = await getState(tab);
     if (!state) return;
-    const frame = await frameInfo(tab.id, media.frameId);
-    if (!frame || frame.documentId !== media.documentId || !framePage(frame.url) ||
-        (!frame.url.startsWith("about:") && !isMediaHost(frame.url, config.mediaHosts))) return;
+    const fields = { network: true, status: details.statusCode || 0, cached: details.fromCache ?? null, permission: "granted" };
+    const reject = async outcome => {
+      if (logDetection(state, config, inspected, outcome, fields)) await saveState(tab.id, state);
+    };
+    if (!isMediaHost(details.url, config.mediaHosts)) return reject("host");
+    const frame = await frameInfo(tab.id, details.frameId);
+    const observed = details.documentId || (request?.frameId === details.frameId ? await request.documentId : null);
+    if (!observed || frame?.documentId !== observed || (details.documentLifecycle && details.documentLifecycle !== "active") ||
+        (frame.documentLifecycle && frame.documentLifecycle !== "active") || !framePage(frame.url)) return reject("frame");
+    const page = framePage(frame.url);
+    const initiator = details.initiator;
+    const frameUrl = page.startsWith("about:") ? (await frameInfo(tab.id, frame.parentFrameId))?.url : frame.url;
+    if (!isMediaHost(frameUrl, config.mediaHosts) ||
+        (initiator && !(initiator === "null" && page.startsWith("about:")) && !isMediaHost(initiator, config.mediaHosts))) return reject("origin");
     // A 206 that started before a same-document route change can arrive after it.
-    const cutoff = Math.max(state.changed?.[0] || 0, state.changed?.[media.frameId] || 0);
-    if (cutoff && (!request || request.time < cutoff)) return;
-    // The old player can issue fresh Range requests after the route changes.
+    const cutoff = Math.max(state.changed[0] || 0, state.changed[details.frameId] || 0);
+    if (cutoff && (!request || request.time < cutoff)) return reject("navigation");
     const aliasUrl = isMediaHost(request?.url, config.mediaHosts) ? new URL(request.url) : null;
     if (aliasUrl) aliasUrl.hash = "";
-    const alias = aliasUrl?.href !== media.url ? aliasUrl?.href : undefined;
-    const retired = state.retired[media.frameId];
-    if (retired?.documentId === media.documentId && [media.url, alias].some(url => retired.urls.includes(url))) return;
-    const previous = Object.values(state.media).find(item => item.url === media.url || (alias && item.sources[media.frameId]?.alias === alias));
-    const source = { frameId: media.frameId, documentId: media.documentId, framePage: framePage(frame.url), alias };
-    const oldSource = previous?.sources[media.frameId];
-    if (previous?.url === media.url && (previous.size === media.size || !media.size) &&
-        oldSource?.documentId === source.documentId && oldSource.framePage === source.framePage && oldSource.alias === alias) return;
-    state.parents[media.frameId] = frame.parentFrameId;
-    const ticket = previous?.ticket ?? crypto.randomUUID();
-    const { url, name, size, loading, screen, time } = media;
-    state.media[ticket] = { ticket, url, name, size: size || previous?.size || 0, loading, screen,
-      time: previous?.time ?? time, sources: { ...previous?.sources, [media.frameId]: source } };
-    await saveState(tab.id, state);
+    const alias = aliasUrl?.href !== inspected.url ? aliasUrl?.href : undefined;
+    const source = { frameId: details.frameId, documentId: observed, framePage: page, alias };
+    if (retiredMedia(state, source, inspected.url)) return reject("navigation");
+    const media = failed ? null : readMedia(details, inspected);
+    state.denied ??= {};
+    if (!media) {
+      if ([401, 403].includes(details.statusCode)) {
+        state.denied[inspected.url] = true;
+        if (alias) state.denied[alias] = true;
+        await saveState(tab.id, state);
+      }
+      return reject(failed ? "network" : inspected.reason);
+    }
+    const wasDenied = state.denied[media.url] || (alias && state.denied[alias]);
+    delete state.denied[media.url];
+    if (alias) delete state.denied[alias];
+    state.parents[details.frameId] = frame.parentFrameId;
+    const { ticket, changed } = addMedia(state, media, source, true);
+    const logged = logDetection(state, config, inspected, "registered", { ...fields, ticket });
+    if (changed || wasDenied || logged) await saveState(tab.id, state);
   });
-}, mediaFilter, ["responseHeaders"]);
+}
+
+chrome.webRequest.onResponseStarted.addListener(details => watchResponse(details), mediaFilter, ["responseHeaders"]);
+chrome.webRequest.onCompleted.addListener(details => requests.delete(details.requestId), mediaFilter);
+chrome.webRequest.onErrorOccurred.addListener(details => watchResponse(details, true), mediaFilter);
 
 function metadata(value, frame) {
   const clean = text => typeof text === "string" ? text.trim().slice(0, 240) : "";
@@ -183,7 +246,7 @@ function metadata(value, frame) {
   for (const video of value?.videos ?? []) {
     const url = secureUrl(video.url)?.href;
     if (url && url.length <= 12000) videos[url] = { duration: positive(video.duration), width: positive(video.width),
-      height: positive(video.height), blocked: video.blocked === true };
+      height: positive(video.height), loaded: video.loaded === true, blocked: video.blocked === true };
   }
   return { title: clean(value?.title), course: clean(value?.course), blocked: value?.blocked === true,
     week: /^(?:[1-9]\d{0,2})주차$/.test(value?.week) ? value.week : "", duration: positive(value?.duration), videos,
@@ -194,14 +257,46 @@ function readFrameMetadata(tabId, documentId) {
   return chrome.tabs.sendMessage(tabId, { type: "readMetadata" }, { documentId }).catch(() => null);
 }
 
+function originPermission(host) {
+  return chrome.permissions.contains({ origins: [`https://${host}/*`] }).catch(() => false);
+}
+
+async function recordPlayerMedia(state, config, frame, item) {
+  let changed = false;
+  for (const [url, video] of Object.entries(item.videos)) {
+    const inspected = inspectMedia({ url });
+    if (!inspected.mp4Name || (!video.loaded && !config.debug)) continue;
+    const source = { frameId: frame.frameId, documentId: frame.documentId, framePage: item.framePage };
+    if (Object.values(state.media).some(candidate => candidate.url === url || candidate.sources[frame.frameId]?.alias === url) ||
+        retiredMedia(state, source, url)) continue;
+    const granted = await originPermission(inspected.host);
+    const fields = { network: false, status: 0, cached: null, duration: video.duration, permission: granted ? "granted" : "withheld" };
+    const reason = !isMediaHost(url, config.mediaHosts) ? "host" : !granted ? "permission" :
+      state.denied?.[url] ? "http" : !video.loaded ? "metadata" : "";
+    if (reason) {
+      if (logDetection(state, config, inspected, reason, fields)) changed = true;
+      continue;
+    }
+    const candidate = addMedia(state, { ...inspected, time: Date.now() }, source, false);
+    state.parents[frame.frameId] = frame.parentFrameId;
+    logDetection(state, config, inspected, "registered", { ...fields, ticket: candidate.ticket });
+    changed ||= candidate.changed;
+  }
+  return changed;
+}
+
 async function storeMetadata(sender, value) {
   const tab = await chrome.tabs.get(sender.tab.id).catch(() => null);
   const state = await getState(tab);
   if (!state) return;
   const frame = await frameInfo(tab.id, sender.frameId);
   if (!frame || frame.documentId !== sender.documentId || framePage(frame.url) !== framePage(sender.url)) return;
-  mergeMetadata(state, sender.frameId, metadata(value, frame));
+  const item = metadata(value, frame);
+  mergeMetadata(state, sender.frameId, item);
   state.parents[sender.frameId] = frame.parentFrameId;
+  if (Object.keys(item.videos).length && (await activeTab())?.id === tab.id) {
+    await recordPlayerMedia(state, await settings(), { ...frame, frameId: sender.frameId }, item);
+  }
   await saveState(tab.id, state);
 }
 
@@ -219,9 +314,10 @@ function mergeMetadata(state, frameId, next) {
     for (const [url, video] of Object.entries(next.videos)) {
       const old = videos[url];
       videos[url] = { duration: video.duration || old?.duration || 0, width: video.width || old?.width || 0,
-        height: video.height || old?.height || 0, blocked: video.blocked || old?.blocked || false };
+        height: video.height || old?.height || 0, loaded: video.loaded, blocked: video.blocked || old?.blocked || false };
     }
-    next.videos = videos;
+    state.metadata[frameId] = { ...next, videos };
+    return;
   }
   state.metadata[frameId] = next;
 }
@@ -232,12 +328,14 @@ function candidateDetails(state, candidate, config) {
     const frame = state.metadata[source.frameId];
     const videos = [frame?.videos?.[candidate.url], frame?.videos?.[source.alias], top?.videos?.[candidate.url], top?.videos?.[source.alias]];
     const measured = videos.find(video => video?.duration) ?? videos.find(video => video?.width);
-    return { ...source, measured, blocked: Boolean(top?.blocked || frame?.blocked || videos.some(video => video?.blocked)) };
+    return { ...source, measured, blocked: Boolean(top?.blocked || frame?.blocked || state.denied?.[candidate.url] ||
+      state.denied?.[source.alias] || videos.some(video => video?.blocked)) };
   });
   const source = sources.find(item => item.measured?.duration) ?? sources.find(item => item.measured?.width) ?? sources[0];
   const info = lectureInfo(state, source.frameId);
   const item = { ...candidate, info, source, duration: source.measured?.duration || 0, width: source.measured?.width || 0,
-    height: source.measured?.height || 0, blocked: sources.some(item => item.blocked),
+    height: source.measured?.height || 0, blocked: sources.some(item => item.blocked) ||
+      Object.values(state.metadata).some(frame => frame.videos?.[candidate.url]?.blocked),
     running: [...transfers.values()].some(job => job.url === candidate.url) };
   const classified = { ...item, ...rankCandidate(item, info.duration) };
   return { ...classified, reasons: filterReasons(classified, config) };
@@ -271,7 +369,12 @@ async function current(context = {}, refresh = false) {
     const value = frame && await readFrameMetadata(tab.id, frame.documentId);
     return [id, frame, value];
   }));
-  for (const [id, frame, value] of readings) if (value) mergeMetadata(state, id, metadata(value, frame));
+  for (const [id, frame, value] of readings) {
+    if (!value) continue;
+    const item = metadata(value, frame);
+    mergeMetadata(state, id, item);
+    await recordPlayerMedia(state, config, { ...frame, frameId: id }, item);
+  }
   if (readings.some(([, , value]) => value)) await saveState(tab.id, state);
   const candidates = Object.values(state.media).map(item => candidateDetails(state, item, config)).sort((a, b) => a.time - b.time);
   const recommended = config.autoRecommend ? recommend(candidates) : null;
@@ -309,7 +412,13 @@ async function visibleJobs() {
 function snapshot(view, jobs) {
   const { supported, config, title, course, week, duration, state, selected, recommended, candidates = [] } = view;
   const target = destination(view);
+  const debug = config.debug ? (state?.diagnostics ?? []).map(({ ticket, ...row }) => {
+    const candidate = candidates.find(item => item.ticket === ticket);
+    return { ...row, size: row.size || candidate?.size || 0, duration: candidate?.duration || row.duration || 0,
+      filters: candidate?.reasons ?? null, blocked: candidate?.blocked ?? null };
+  }) : null;
   return { supported, title, course, week, duration, jobs, scope: state?.scope, selected: selected?.ticket, recommended: recommended?.ticket,
+    debug,
     filteredDefault: config.showFiltered, policy: { enabled: config.filterVideos, seconds: config.minimumSeconds,
       megabytes: config.minimumMegabytes, excludeLoading: config.excludeLoading },
     destination: supported && state ? JSON.stringify(target) : "",
@@ -349,6 +458,12 @@ async function start(context, ticket, approvedPath) {
       JSON.stringify(destination(live)) !== JSON.stringify(target)) {
     return { ok: false, error: "강의 또는 다운로드 상태가 바뀌었습니다. 선택한 영상을 확인하세요." };
   }
+  const permittedHosts = [...new Set([...defaultMediaHosts, ...config.mediaHosts])];
+  const grants = await Promise.all(permittedHosts.map(originPermission));
+  const downloadHost = secureUrl(live.selected.url)?.hostname;
+  if (!downloadHost || !(await originPermission(downloadHost))) {
+    return { ok: false, error: "Chrome에서 이 영상 서버에 대한 접근 권한을 허용하세요." };
+  }
   const source = live.selected.source;
   const [focused, root, frame] = await Promise.all([activeTab(), frameInfo(live.tab.id, 0), frameInfo(live.tab.id, source.frameId)]);
   if (focused?.id !== live.tab.id || root?.documentId !== live.state.documentId || pageKey(root.url) !== live.state.page ||
@@ -378,7 +493,7 @@ async function start(context, ticket, approvedPath) {
   });
   try {
     port.postMessage({ type: "download", ...target, url: live.selected.url, duplicateApproved,
-      mediaHosts: config.mediaHosts, total: live.selected.size });
+      mediaHosts: permittedHosts.filter((_, index) => grants[index]), total: live.selected.size });
   } catch {
     await end(job, { status: "failed", error: "로컬 프로그램에 다운로드 요청을 전달하지 못했습니다." });
     return { ok: false, error: "로컬 프로그램 설치 상태를 확인하세요." };

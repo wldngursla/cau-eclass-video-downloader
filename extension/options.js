@@ -1,9 +1,9 @@
-import { defaults, defaultFolder, normalizeSettings, secureUrl, validNumber } from "./model.js";
+import { defaults, defaultFolder, isDefaultMediaHost, normalizeSettings, secureUrl, validNumber } from "./model.js";
 
 const field = id => document.getElementById(id);
 const send = (type, fields = {}) => chrome.runtime.sendMessage({ type, ...fields });
 const read = async () => normalizeSettings((await chrome.storage.local.get("settings")).settings);
-const toggles = ["courseFolders", "weekFolders", "stripSection", "inlineButton", "filterVideos", "excludeLoading", "showFiltered", "autoRecommend"];
+const toggles = ["courseFolders", "weekFolders", "stripSection", "inlineButton", "filterVideos", "excludeLoading", "showFiltered", "autoRecommend", "debug"];
 const numbers = ["minimumSeconds", "minimumMegabytes", "maxConcurrent"];
 let windowsFolder = defaultFolder;
 
@@ -139,8 +139,8 @@ field("mediaForm").addEventListener("submit", async event => {
     status("hostMessage", "media.example.edu 형식으로 호스트 이름만 입력하세요.", true);
     return;
   }
-  if (raw.endsWith(".cau.ac.kr")) {
-    status("hostMessage", "중앙대 도메인은 기본으로 지원됩니다.");
+  if (isDefaultMediaHost(raw)) {
+    status("hostMessage", "이 서버는 기본으로 지원됩니다. Chrome 확장 프로그램의 사이트 액세스를 확인하세요.");
     return;
   }
   try {

@@ -42,6 +42,11 @@
       <button id="download" class="primary" type="button" disabled>다운로드</button>
       <button id="open" class="secondary" type="button">저장 폴더 열기</button>
     </div>
+    <details id="debugPanel" class="debug-panel" hidden>
+      <summary>영상 감지 디버그</summary>
+      <pre id="debugOutput" tabindex="0"></pre>
+      <button id="copyDebug" class="secondary" type="button">디버그 정보 복사</button>
+    </details>
     <section id="transfers" class="transfers" aria-labelledby="transfersTitle" hidden>
       <h2 id="transfersTitle">다운로드 내역</h2>
       <div id="jobs"></div>

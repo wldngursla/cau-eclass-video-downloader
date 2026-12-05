@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { courseLabel, defaults, filterReasons, isMediaHost, isSite, lectureInfo, normalizeSettings, pageKey, rankCandidate,
+import { courseLabel, defaults, diagnosticName, filterReasons, inspectMedia, isMediaHost, isSite, lectureInfo, normalizeSettings, pageKey, rankCandidate,
   readMedia, recommend } from "../extension/model.js";
 
 const request = (url, headers = [], statusCode = 206) => ({
@@ -15,6 +15,24 @@ test("MP4 detection prefers screen and reads complete size from range headers", 
   assert.equal(media.size, 1000);
   assert.ok(media.screen);
   assert.equal(readMedia(request("https://media.cau.ac.kr/lecture/screen.mp4", [["Content-Length", "100"]])).size, 0);
+});
+
+test("the CAU CDN's cached 206 reports the full size, never the body length", () => {
+  const url = "https://cau-cms-object.cdn.gov-ntruss.com/assets/screen.mp4?token=sample";
+  const headers = [["Content-Type", "video/mp4"], ["Content-Length", "625389948"],
+    ["Content-Range", "bytes 3145728-628535675/628535676"], ["Accept-Ranges", "bytes"]];
+  const details = { ...request(url, headers), fromCache: true };
+  assert.ok(isMediaHost(url));
+  assert.ok(!isMediaHost("https://another.cdn.gov-ntruss.com/asset.mp4"));
+  assert.ok(!isMediaHost("https://cau-cms-object.cdn.gov-ntruss.com.example.org/asset.mp4"));
+  assert.equal(readMedia(details).name, "screen.mp4");
+  assert.equal(readMedia(details).size, 628535676);
+  assert.deepEqual(filterReasons(readMedia(details), defaults), []);
+  assert.equal(readMedia(request(url, headers.filter(([name]) => name !== "Content-Range"))).size, 0);
+  assert.equal(inspectMedia({ ...details, statusCode: 403 }).reason, "http");
+  assert.equal(diagnosticName("screen.mp4?token=sample"), "screen.mp4");
+  assert.equal(diagnosticName("screen.mp4%3Ftoken%3Dsample"), "screen.mp4");
+  assert.equal(diagnosticName("eyJsample.HeaderSample.PayloadSample.mp4"), "[가림].mp4");
 });
 
 test("named loaders remain candidates and non-video or restricted responses are ignored", () => {

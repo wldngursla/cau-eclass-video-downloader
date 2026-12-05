@@ -1,5 +1,7 @@
 const lectureMetadata = (() => {
   const generic = /^(?:중앙대학교(?:\s*(?:e-?class|이클래스))?|e-?class|canvas|x-?learning|학습관리시스템|강의\s*(?:콘텐츠|영상|보기|목록|제목|재생)|동영상(?:\s*(?:강의|플레이어))?|주차\s*학습|학습하기|학습\s*목차|과목\s*탐색|홈|로그인|dashboard|home|course (?:modules|navigation)|screen(?:\.mp4)?|preloader(?:\.mp4)?)$/i;
+  const durationLabel = /^(?:동?영상\s*(?:길이|시간)|(?:동?영상\s*)?재생\s*시간)\s*[:：]?\s*/;
+  const playerControls = "video, .video-js, .vjs-control-bar, [role=slider]";
   const encrypted = new WeakMap();
   document.addEventListener("encrypted", event => {
     if (event.target instanceof HTMLVideoElement) encrypted.set(event.target, event.target.currentSrc || event.target.src);
@@ -52,7 +54,7 @@ const lectureMetadata = (() => {
 
   function duration(text, numeric = false) {
     const value = String(text ?? "").trim();
-    const label = value.replace(/^(?:영상\s*(?:길이|시간)|재생\s*시간|동영상\s*(?:길이|시간))\s*[:：]?\s*/, "");
+    const label = value.replace(durationLabel, "");
     if (numeric && /^\d+(?:\.\d+)?$/.test(label)) return Number(label);
     if (/^(?:\d{1,3}:)?\d{1,3}:[0-5]\d$/.test(label)) {
       const parts = label.split(":").map(Number);
@@ -65,18 +67,32 @@ const lectureMetadata = (() => {
     return units ? Number(units[1] || 0) * 3600 + Number(units[2] || 0) * 60 + Number(units[3] || 0) : 0;
   }
 
+  function labeledDuration(node) {
+    const label = node.textContent.trim();
+    if (label.length > 80 || !durationLabel.test(label) || !visible(node) || node.closest(playerControls)) return 0;
+    const inline = duration(label);
+    if (inline || label.replace(durationLabel, "")) return inline;
+    // Label and value can live in sibling wrappers, a table row or a definition list.
+    for (let current = node, level = 0; current && level < 3; current = current.parentElement, level++) {
+      if (current.textContent.trim() !== label) break;
+      const sibling = current.nextElementSibling;
+      if (!visible(sibling) || sibling.closest(playerControls)) continue;
+      const time = sibling.matches("time[datetime]") ? sibling : sibling.querySelector("time[datetime]");
+      const seconds = duration(time?.getAttribute("datetime")) || duration(sibling.textContent);
+      if (seconds) return seconds;
+    }
+    return 0;
+  }
+
   function pageDuration() {
     for (const node of document.querySelectorAll('[data-lecture-duration], [data-video-duration], .lecture-duration, .video-duration, .content-duration, [itemtype$="VideoObject"] [itemprop="duration"]')) {
-      if (!visible(node) || node.closest("video, .video-js, [role=slider]")) continue;
+      if (!visible(node) || node.closest(playerControls)) continue;
       const seconds = duration(node.dataset.lectureDuration || node.dataset.videoDuration || node.getAttribute("datetime") ||
         node.getAttribute("content"), true) || duration(node.textContent);
       if (seconds) return seconds;
     }
-    for (const node of document.querySelectorAll('main dt, main p, main span, #content dt, #content p, #content span')) {
-      const label = node.textContent.trim();
-      if (label.length > 44 || !/^(?:영상\s*(?:길이|시간)|재생\s*시간|동영상\s*(?:길이|시간))/.test(label) ||
-          !visible(node) || node.closest(".video-js, [role=slider]")) continue;
-      const seconds = duration(label) || (/[:：]?$/.test(label) && duration(node.nextElementSibling?.textContent));
+    for (const node of document.querySelectorAll("dt, th, td, label, p, span, strong, div")) {
+      const seconds = labeledDuration(node);
       if (seconds) return seconds;
     }
     return 0;
@@ -90,7 +106,8 @@ const lectureMetadata = (() => {
       parsed.hash = "";
       if (parsed.protocol === "https:" && parsed.href.length <= 12000) url = parsed.href;
     } catch { /* the element has no source yet */ }
-    return { url, duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0,
+    return { url, loaded: Boolean(video.currentSrc && video.readyState >= HTMLMediaElement.HAVE_METADATA),
+      duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0,
       width: video.videoWidth, height: video.videoHeight, blocked: Boolean(video.mediaKeys) ||
         encrypted.get(video) === src || /(?:^|\s)nodownload(?:\s|$)/i.test(video.getAttribute("controlslist") ?? "") };
   }
