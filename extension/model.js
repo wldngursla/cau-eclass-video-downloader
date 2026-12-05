@@ -1,6 +1,33 @@
-export const defaults = { folder: "", courseFolders: true, inlineButton: false, mediaHosts: [] };
-export const defaultFolder = "%USERPROFILE%\\Downloads\\E-Class";
+export const defaults = {
+  folder: "", folderMode: "default", courseFolders: true, weekFolders: true, stripSection: true, duplicates: "confirm",
+  filterVideos: true, minimumSeconds: 5, minimumMegabytes: 1, excludeLoading: true, showFiltered: false, autoRecommend: true,
+  maxConcurrent: 4, inlineButton: false, mediaHosts: [],
+};
+export const defaultFolder = "%USERPROFILE%\\Videos";
+export const megabyte = 1_000_000;
 const siteHosts = new Set(["eclass.cau.ac.kr", "eclass2.cau.ac.kr", "eclass3.cau.ac.kr", "ocs.cau.ac.kr"]);
+
+export function validNumber(value, minimum, maximum) {
+  return typeof value === "number" && Number.isFinite(value) && value >= minimum && value <= maximum;
+}
+
+export function normalizeSettings(stored = {}) {
+  const folder = typeof stored.folder === "string" ? stored.folder.trim() : "";
+  // The old options page saved explicitly entered paths as absolute paths.
+  const legacyDefault = /^%USERPROFILE%[\\/]Downloads[\\/]E-Class[\\/]*$/i.test(folder);
+  const custom = folder && stored.folderMode !== "default" && (stored.folderMode === "custom" || !legacyDefault);
+  return { ...defaults, ...stored, folder: custom ? folder : "", folderMode: custom ? "custom" : "default",
+    minimumSeconds: validNumber(stored.minimumSeconds, 0, 86400) ? stored.minimumSeconds : defaults.minimumSeconds,
+    minimumMegabytes: validNumber(stored.minimumMegabytes, 0, 1000000) ? stored.minimumMegabytes : defaults.minimumMegabytes,
+    maxConcurrent: Number.isInteger(stored.maxConcurrent) && validNumber(stored.maxConcurrent, 1, 4) ? stored.maxConcurrent : defaults.maxConcurrent,
+    duplicates: ["confirm", "rename", "skip"].includes(stored.duplicates) ? stored.duplicates : defaults.duplicates,
+  };
+}
+
+export function courseLabel(value, stripSection) {
+  if (!stripSection) return value;
+  return value.replace(/\s*(?:[-–·:]\s*)?(?:\(\s*(?:제\s*)?\d+\s*분반\s*\)|\[\s*(?:제\s*)?\d+\s*분반\s*\]|(?:제\s*)?\d+\s*분반)\s*$/, "").trim();
+}
 
 export function secureUrl(value) {
   try {
@@ -35,36 +62,78 @@ function bytes(value) {
   return Number.isSafeInteger(size) && size > 0 ? size : 0;
 }
 
+function filename(path, disposition = "") {
+  const encoded = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)/i.exec(disposition)?.[1];
+  const fallback = /(?:^|;)\s*filename\s*=\s*(?:"([^"]+)"|([^;]+))/i.exec(disposition);
+  let name;
+  try { if (encoded) name = decodeURIComponent(encoded.trim()); } catch { /* try the plain filename */ }
+  if (!name) name = fallback?.[1] || fallback?.[2]?.trim() || (/\.mp4$/i.test(path) ? path : "");
+  return name?.split(/[/\\]/).pop()?.trim().slice(0, 240) || "";
+}
+
+export function loadingName(name) {
+  return /^(?:pre[-_ ]?load(?:er|ing)?|loading(?:[-_ ]?(?:screen|video|clip))?|buffering|spinner)(?:[-_. ]\d+)?\.mp4$/i.test(name);
+}
+
 export function readMedia(details) {
   if (details.method !== "GET" || ![200, 206].includes(details.statusCode)) return null;
   const url = secureUrl(details.url);
   if (!url || url.href.length > 12000) return null;
-  let name = url.pathname.split("/").pop().toLowerCase();
-  try { name = decodeURIComponent(name); } catch { return null; }
-  if (name === "preloader.mp4") return null;
+  let path = url.pathname.split("/").pop();
+  try { path = decodeURIComponent(path); } catch { return null; }
   const headers = Object.fromEntries((details.responseHeaders ?? []).map(({ name, value }) => [name.toLowerCase(), value]));
+  const name = filename(path, headers["content-disposition"]);
   const type = headers["content-type"]?.split(";")[0].trim().toLowerCase();
   if (!["video/mp4", "application/mp4"].includes(type) &&
-      !(name.endsWith(".mp4") && (!type || type === "application/octet-stream" || type === "binary/octet-stream"))) return null;
-  const range = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(headers["content-range"] ?? "");
-  const size = details.statusCode === 206 ? bytes(range?.[3]) : (headers["content-encoding"] ? 0 : bytes(headers["content-length"]));
+      !((/\.mp4$/i.test(path) || /\.mp4$/i.test(name)) && (!type || type === "application/octet-stream" || type === "binary/octet-stream"))) return null;
+  const range = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec((headers["content-range"] ?? "").trim());
+  const rangeSize = range && Number(range[1]) <= Number(range[2]) && Number(range[2]) < Number(range[3]) ? bytes(range[3]) : 0;
+  const encoding = headers["content-encoding"]?.trim().toLowerCase();
+  const size = details.statusCode === 206 ? rangeSize : (!encoding || encoding === "identity" ? bytes(headers["content-length"]) : 0);
   url.hash = "";
-  return { url: url.href, size, rank: name === "screen.mp4" ? 2 : 1, frameId: details.frameId,
+  return { url: url.href, name: name || "원본 파일명 확인 불가", size, loading: loadingName(name) || loadingName(path),
+    screen: /^screen\.mp4$/i.test(path) || /^screen\.mp4$/i.test(name), frameId: details.frameId,
     documentId: details.documentId, time: details.timeStamp };
 }
 
-export function selectMedia(state) {
-  return Object.values(state.media).sort((a, b) => b.rank - a.rank || b.time - a.time)[0];
+export function rankCandidate(candidate, lectureDuration) {
+  const { loading, duration, screen } = candidate;
+  if (loading) return { kind: "loading", score: 0 };
+  if (!duration) return { kind: "unknown", score: 0 };
+  if (lectureDuration) {
+    const difference = Math.abs(duration - lectureDuration);
+    if (difference <= Math.min(15, Math.max(1, lectureDuration * 0.025))) {
+      return { kind: "lecture", score: 200 + (screen ? 5 : 0) - Math.min(4, difference) };
+    }
+    if (duration <= 8 && lectureDuration >= 30) return { kind: "loadingGuess", score: 0 };
+    return { kind: "unknown", score: 0 };
+  }
+  return duration >= 30 ? { kind: "lecture", score: screen ? 110 : 100 } : { kind: "unknown", score: 0 };
 }
 
-export function lectureInfo(state, media) {
+export function recommend(candidates) {
+  const ranked = candidates.filter(item => !item.blocked && !item.reasons?.length && item.score > 0).sort((a, b) => b.score - a.score);
+  return ranked[0]?.score > (ranked[1]?.score ?? 0) ? ranked[0] : null;
+}
+
+export function filterReasons(candidate, settings) {
+  if (!settings.filterVideos) return [];
+  const reasons = [];
+  if (settings.excludeLoading && ["loading", "loadingGuess"].includes(candidate.kind)) reasons.push("loading");
+  if (candidate.duration > 0 && candidate.duration <= settings.minimumSeconds) reasons.push("duration");
+  if (candidate.size > 0 && candidate.size <= settings.minimumMegabytes * megabyte) reasons.push("size");
+  return reasons;
+}
+
+export function lectureInfo(state, frameId = 0) {
   const top = state.metadata[0] ?? {};
-  const frame = state.metadata[media?.frameId] ?? {};
+  const frame = state.metadata[frameId] ?? {};
   const frames = Object.values(state.metadata).filter(item => item !== top && item !== frame);
   const titles = [top, frame, ...frames].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
   return {
     title: titles.find(item => item.title)?.title ?? "",
     course: top.course || frame.course || frames.find(item => item.course)?.course || "",
-    blocked: Boolean(frame.blocked || top.blocked),
+    week: top.week || frame.week || frames.find(item => item.week)?.week || "",
+    duration: top.duration || frame.duration || frames.find(item => item.duration)?.duration || 0,
   };
 }

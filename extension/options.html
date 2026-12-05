@@ -15,15 +15,58 @@
       <p id="connection" class="muted" role="status">연결 상태 확인 중</p>
       <button id="check" class="secondary" type="button">연결 다시 확인</button>
     </section>
-    <form id="preferences" class="option-group">
-      <h2>저장</h2>
-      <label for="folder">저장 경로</label>
-      <input id="folder" type="text" autocomplete="off" spellcheck="false">
-      <p class="muted" id="folderHelp">비워 두면 기본 저장 경로를 사용합니다.</p>
-      <label class="check"><input id="courseFolders" type="checkbox"> 과목별 폴더 자동 생성</label>
-      <label class="check"><input id="inlineButton" type="checkbox"> 강의 페이지에 다운로드 버튼 표시</label>
-      <button class="primary" type="submit">설정 저장</button>
-      <p id="saveMessage" class="message" role="status" hidden></p>
+    <form id="preferences">
+      <section class="option-group" aria-labelledby="filterTitle">
+        <h2 id="filterTitle">영상 필터링</h2>
+        <p id="applied" class="muted" role="status"></p>
+        <label class="check"><input id="filterVideos" type="checkbox"> 영상 자동 필터링</label>
+        <div class="number-fields">
+          <label>제외할 재생 시간 (초 이하)
+            <input id="minimumSeconds" type="number" min="0" max="86400" step="any" required>
+          </label>
+          <label>제외할 파일 용량 (MB 이하)
+            <input id="minimumMegabytes" type="number" min="0" max="1000000" step="any" required>
+          </label>
+        </div>
+        <label class="check"><input id="excludeLoading" type="checkbox"> 로딩 영상 자동 제외</label>
+        <label class="check"><input id="showFiltered" type="checkbox"> 팝업에서 필터링된 영상 기본 표시</label>
+        <label class="check"><input id="autoRecommend" type="checkbox"> 실제 강의 영상 자동 추천</label>
+      </section>
+      <section class="option-group" aria-labelledby="storageTitle">
+        <h2 id="storageTitle">저장</h2>
+        <label for="folderMode">저장 위치</label>
+        <select id="folderMode">
+          <option value="default">Windows 동영상 폴더</option>
+          <option value="custom">사용자 지정</option>
+        </select>
+        <label for="folder">사용자 지정 저장 경로</label>
+        <input id="folder" type="text" autocomplete="off" spellcheck="false" aria-describedby="folderHelp">
+        <p class="muted" id="folderHelp"></p>
+        <label class="check"><input id="courseFolders" type="checkbox"> 과목별 폴더 자동 생성</label>
+        <label class="check"><input id="weekFolders" type="checkbox"> 주차별 폴더 자동 생성</label>
+        <label class="check"><input id="stripSection" type="checkbox"> 과목명에서 분반 정보 제거</label>
+        <label for="duplicates">같은 이름의 파일이 있을 때</label>
+        <select id="duplicates">
+          <option value="confirm">번호를 붙여 저장할지 확인</option>
+          <option value="rename">자동으로 번호를 붙여 저장</option>
+          <option value="skip">다운로드 건너뛰기</option>
+        </select>
+        <p id="structure" class="muted path"></p>
+      </section>
+      <section class="option-group" aria-labelledby="downloadTitle">
+        <h2 id="downloadTitle">다운로드</h2>
+        <label>최대 동시 다운로드 개수
+          <input id="maxConcurrent" type="number" min="1" max="4" step="1" required>
+        </label>
+        <label class="check"><input id="inlineButton" type="checkbox"> 강의 페이지에 다운로드 버튼 표시</label>
+      </section>
+      <div class="option-group">
+        <div class="actions">
+          <button id="saveSettings" class="primary" type="submit">설정 저장</button>
+          <button id="restoreDefaults" class="secondary" type="button">기본값 복원</button>
+        </div>
+        <p id="saveMessage" class="message" role="status" hidden></p>
+      </div>
     </form>
     <form id="mediaForm" class="option-group">
       <h2>추가 영상 서버</h2>

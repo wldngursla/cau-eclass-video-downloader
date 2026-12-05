@@ -1,8 +1,11 @@
-import { defaults, defaultFolder, secureUrl } from "./model.js";
+import { defaults, defaultFolder, normalizeSettings, secureUrl, validNumber } from "./model.js";
 
 const field = id => document.getElementById(id);
 const send = (type, fields = {}) => chrome.runtime.sendMessage({ type, ...fields });
-const read = async () => ({ ...defaults, ...(await chrome.storage.local.get("settings")).settings });
+const read = async () => normalizeSettings((await chrome.storage.local.get("settings")).settings);
+const toggles = ["courseFolders", "weekFolders", "stripSection", "inlineButton", "filterVideos", "excludeLoading", "showFiltered", "autoRecommend"];
+const numbers = ["minimumSeconds", "minimumMegabytes", "maxConcurrent"];
+let windowsFolder = defaultFolder;
 
 function status(id, text, error = false) {
   const node = field(id);
@@ -18,7 +21,7 @@ async function check() {
     const value = await send("ping");
     status("connection", value?.ok ? "로컬 프로그램에 연결되었습니다. Windows curl.exe를 사용할 수 있습니다."
       : value?.error || "연결할 수 없습니다. Install.ps1을 실행하세요.", !value?.ok);
-    if (value?.folder) field("folder").placeholder = value.folder;
+    if (value?.folder) { windowsFolder = value.folder; updateStructure(); }
   } catch {
     status("connection", "확장 프로그램을 다시 로드한 후 연결을 확인하세요.", true);
   } finally {
@@ -56,33 +59,75 @@ function renderHosts(hosts) {
   }
 }
 
-field("folder").placeholder = defaultFolder;
-field("folder").setAttribute("aria-describedby", "folderHelp");
+function updateStructure() {
+  const custom = field("folderMode").value === "custom";
+  const input = field("folder");
+  input.disabled = !custom;
+  input.required = custom;
+  input.placeholder = custom ? "D:\\강의 영상" : windowsFolder;
+  field("folderHelp").textContent = `Windows 동영상 폴더 · ${windowsFolder}`;
+  const parts = [custom ? input.value.trim() || "사용자 지정 경로" : windowsFolder];
+  if (field("courseFolders").checked) parts.push(field("stripSection").checked ? "과목명" : "과목명 03분반");
+  if (field("weekFolders").checked) parts.push("9주차");
+  parts.push("강의명.mp4");
+  field("structure").textContent = `폴더 구조 예시 · ${parts.map(part => part.replace(/[\\/]+$/, "")).join("\\")}`;
+}
+
+function renderPreferences(settings) {
+  for (const key of toggles) field(key).checked = settings[key];
+  for (const key of [...numbers, "folderMode", "folder", "duplicates"]) field(key).value = settings[key];
+  field("applied").textContent = settings.filterVideos
+    ? `현재 기준 · ${settings.minimumSeconds}초 이하 또는 ${settings.minimumMegabytes} MB 이하 제외${settings.excludeLoading ? " · 로딩 영상 제외" : ""}`
+    : "현재 기준 · 영상 필터링 꺼짐";
+  updateStructure();
+}
+
 const config = await read();
-field("folder").value = config.folder;
-field("courseFolders").checked = config.courseFolders;
-field("inlineButton").checked = config.inlineButton;
+renderPreferences(config);
 renderHosts(config.mediaHosts);
 check();
 field("check").addEventListener("click", check);
+for (const key of ["folderMode", "folder", "courseFolders", "weekFolders", "stripSection"]) {
+  field(key).addEventListener("input", updateStructure);
+}
+
+field("restoreDefaults").addEventListener("click", async () => {
+  try {
+    const current = await read();
+    const settings = { ...defaults, mediaHosts: current.mediaHosts };
+    await chrome.storage.local.set({ settings });
+    renderPreferences(settings);
+    status("saveMessage", "기본 설정을 복원했습니다.");
+  } catch { status("saveMessage", "기본 설정을 복원하지 못했습니다.", true); }
+});
 
 field("preferences").addEventListener("submit", async event => {
   event.preventDefault();
-  const raw = field("folder").value.trim();
+  const custom = field("folderMode").value === "custom";
+  const raw = custom ? field("folder").value.trim() : "";
+  const values = Object.fromEntries(numbers.map(key => [key, field(key).valueAsNumber]));
+  if ((custom && !raw) || !validNumber(values.minimumSeconds, 0, 86400) || !validNumber(values.minimumMegabytes, 0, 1000000) ||
+    !Number.isInteger(values.maxConcurrent) || !validNumber(values.maxConcurrent, 1, 4)) {
+    status("saveMessage", "저장 경로와 입력값의 범위를 확인하세요.", true);
+    return;
+  }
+  const save = field("saveSettings");
+  const restore = field("restoreDefaults");
+  save.disabled = restore.disabled = true;
   try {
     const validation = raw ? await send("validateFolder", { folder: raw }) : { ok: true };
     if (!validation?.ok) {
       status("saveMessage", validation?.error || "저장 경로를 확인할 수 없습니다.", true);
       return;
     }
-    const settings = { ...await read(), folder: raw ? validation.folder : "", courseFolders: field("courseFolders").checked,
-      inlineButton: field("inlineButton").checked };
+    const settings = { ...await read(), ...Object.fromEntries(toggles.map(key => [key, field(key).checked])), ...values,
+      folderMode: custom ? "custom" : "default", folder: raw ? validation.folder : "", duplicates: field("duplicates").value };
     await chrome.storage.local.set({ settings });
-    field("folder").value = settings.folder;
+    renderPreferences(settings);
     status("saveMessage", "설정을 저장했습니다.");
   } catch {
     status("saveMessage", "설정을 저장하지 못했습니다.", true);
-  }
+  } finally { save.disabled = restore.disabled = false; }
 });
 
 field("mediaForm").addEventListener("submit", async event => {

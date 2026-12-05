@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -102,11 +102,24 @@ test("Windows native host framing, curl responses, cancellation, and file handli
     } finally { await session.close(); }
   }
 
+  async function inspect(message) {
+    const session = host(executable);
+    try { session.send(message); return await session.wait(reply => typeof reply.ok === "boolean"); }
+    finally { await session.close(); }
+  }
+
   await t.test("ping and folder validation", async () => {
     const session = host(executable);
     try {
       session.send({ type: "ping" });
-      assert.equal((await session.wait(message => message.folder)).ok, true);
+      const registered = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Environment]::GetFolderPath([Environment+SpecialFolder]::MyVideos,[Environment+SpecialFolderOption]::DoNotVerify)"],
+      { encoding: "utf8", windowsHide: true });
+      const ping = await session.wait(message => message.folder);
+      assert.equal(ping.ok, true);
+      assert.equal(ping.protocol, 2);
+      assert.equal(registered.status, 0);
+      assert.equal(ping.folder, registered.stdout.trim());
       session.send({ type: "validateFolder", folder: "relative\\path" });
       assert.equal((await session.wait(message => !message.ok)).ok, false);
     } finally { await session.close(); }
@@ -127,13 +140,47 @@ test("Windows native host framing, curl responses, cancellation, and file handli
     assert.equal(complete.file, path.join(folder, "ASIC_설계", "_CON.mp4"));
     assert.ok((await readFile(complete.file)).equals(video));
   });
+  await t.test("course and week folders, miscellaneous week, and exact path preview", async () => {
+    const target = { ...request, courseFolders: true, weekFolders: true, week: "9주차", title: "EC_03_20_ENERGY-COENERGY" };
+    const expected = path.join(folder, course, "9주차", target.title + ".mp4");
+    const preview = await inspect({ ...target, type: "preview" });
+    assert.equal(preview.file, expected);
+    assert.equal(preview.collision, false);
+    assert.equal((await run("/screen.mp4", target)).file, expected);
+    const unknown = await run("/screen.mp4", { ...target, week: "", title: "강의 이름" });
+    assert.equal(unknown.file, path.join(folder, course, "기타", "강의 이름.mp4"));
+    assert.equal((await inspect({ ...target, type: "preview", courseFolders: false, weekFolders: false })).file,
+      path.join(folder, target.title + ".mp4"));
+  });
+  await t.test("confirmation, rename, and skip preserve a previously saved loading file", async () => {
+    const target = { ...request, courseFolders: true, weekFolders: true, week: "2주차", title: "EM_CH0_00_INTRO", duplicates: "confirm" };
+    const directory = path.join(folder, course, target.week);
+    const original = path.join(directory, target.title + ".mp4");
+    const preloader = Buffer.from("previous loading file");
+    await mkdir(directory, { recursive: true });
+    await writeFile(original, preloader);
+    const preview = await inspect({ ...target, type: "preview" });
+    assert.equal(preview.collision, true);
+    assert.equal(preview.original, original);
+    assert.equal(preview.file, path.join(directory, target.title + " (2).mp4"));
+    const calls = requests.length;
+    assert.match((await run("/screen.mp4", target)).error, /번호를 붙여/);
+    assert.match((await run("/screen.mp4", { ...target, duplicates: "skip" })).error, /건너뛰었습니다/);
+    assert.equal(requests.length, calls);
+    const approved = await run("/screen.mp4", { ...target, duplicateApproved: true });
+    assert.equal(approved.file, preview.file);
+    const automatic = await run("/screen.mp4", { ...target, duplicates: "rename" });
+    assert.equal(automatic.file, path.join(directory, target.title + " (3).mp4"));
+    assert.deepEqual(await readFile(original), preloader);
+    assert.deepEqual(await readFile(approved.file), video);
+  });
   await t.test("rejected redirect, forbidden response, login page, and incomplete MP4", async () => {
     for (const [url, error] of [["/blocked-redirect", /리디렉션/], ["/403", /HTTP 403/], ["/html", /MP4 파일이 아닙니다/], ["/partial", /일부만/]]) {
       const reply = await run(url);
       assert.equal(reply.status, "failed", JSON.stringify(reply));
       assert.match(reply.error, error);
     }
-    assert.equal((await readdir(path.join(folder, course))).length, 2);
+    assert.equal((await readdir(path.join(folder, course))).filter(item => item.endsWith(".mp4")).length, 2);
   });
   await t.test("transfer reports bytes, speed and ETA, and cancelling cleans up temporary files", async () => {
     const session = host(executable);
@@ -145,6 +192,6 @@ test("Windows native host framing, curl responses, cancellation, and file handli
       session.send({ type: "cancel" });
       assert.equal((await session.wait(message => message.type === "result")).status, "cancelled");
     } finally { await session.close(); }
-    assert.equal((await readdir(path.join(folder, course))).length, 2);
+    assert.equal((await readdir(path.join(folder, course))).filter(item => item.endsWith(".mp4")).length, 2);
   });
 });

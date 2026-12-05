@@ -12,11 +12,11 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; }
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 button { cursor: pointer; border-radius: 7px; min-height: 35px; padding: 7px 11px; font-weight: 700; }
 button:disabled { opacity: .5; cursor: default; }
-button:focus-visible, input:focus-visible { outline: 2px solid #237bb3; outline-offset: 2px; }
-.popup { width: 370px; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #237bb3; outline-offset: 2px; }
+.popup { width: 500px; }
 .top { background: var(--surface); display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: 9px; }
 .mark { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; background: #e4eef6; color: var(--primary); font: 700 20px "Segoe UI", sans-serif; }
@@ -50,12 +50,32 @@ h3 { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .job p { white-space: pre-line; overflow-wrap: anywhere; }
 .job progress { width: 100%; height: 8px; margin: 6px 0 0; accent-color: var(--primary); }
 .cancel { margin: 2px 0 0 -7px; padding: 4px 6px; min-height: 26px; font-size: 11px; }
+.media { margin-top: 12px; }
+.section-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.section-top h2 { font-size: 15px; }
+.section-top button { min-height: 29px; font-size: 12px; }
+.check { display: flex; align-items: center; gap: 5px; margin-top: 8px; }
+.media-scroll { max-height: 210px; overflow-y: auto; margin-top: 8px; }
+.candidate { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 9px; padding: 9px 8px; background: var(--surface); }
+.candidate + .candidate, #filtered:not(:empty) { border-top: 1px solid var(--line); }
+.candidate:has(input:checked) { background: #e6f1fa; }
+.candidate input { margin: 2px 0 0; accent-color: var(--primary); }
+.candidate strong, .path { overflow-wrap: anywhere; }
+.candidate .muted { margin-top: 3px; }
+#filtered .candidate { background: #eef2f6; }
+#filtered .candidate:has(input:checked) { background: #e6f1fa; }
+.recommendation { margin-left: 7px; color: #14644f; font-size: 11px; font-weight: 700; }
+dialog { width: min(420px, 92vw); color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+dialog::backdrop { background: #162e4466; }
 .options main { width: min(100% - 28px, 610px); margin: 28px auto; }
 .options .top { border: 1px solid var(--line); border-radius: 9px; }
 .option-group { background: var(--surface); border: 1px solid var(--line); border-radius: 9px; padding: 16px; margin-top: 12px; }
 .option-group h2 { font-size: 15px; margin-bottom: 10px; }
 .option-group label { display: block; margin: 10px 0 5px; }
 .option-group input[type="text"] { width: 100%; padding: 8px; border: 1px solid #c6d4df; border-radius: 7px; color: inherit; }
+.option-group input[type="number"], .option-group select { display: block; max-width: 100%; padding: 7px; margin-top: 5px; border: 1px solid #c6d4df; border-radius: 7px; color: inherit; background: var(--surface); }
+.option-group input[type="number"] { width: 100%; max-width: 10em; }
+.number-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; }
 .option-group .actions input { width: auto; }
 .option-group .check { display: flex; align-items: center; gap: 5px; }
 .option-group input[type="checkbox"] { accent-color: var(--primary); }

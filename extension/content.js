@@ -31,10 +31,12 @@
   });
   new MutationObserver(schedule).observe(document.documentElement, {
     childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ["hidden", "title", "aria-current", "aria-hidden", "controlslist", "data-lecture-title", "data-course-name", "src"]
+    attributeFilter: ["hidden", "title", "aria-current", "aria-hidden", "controlslist", "data-lecture-title", "data-course-name",
+      "data-week", "data-lecture-duration", "data-video-duration", "datetime", "src"]
   });
-  document.addEventListener("loadedmetadata", schedule, true);
-  document.addEventListener("encrypted", schedule, true);
+  for (const type of ["loadedmetadata", "durationchange", "resize", "emptied", "encrypted"]) {
+    document.addEventListener(type, () => report(), true);
+  }
   window.addEventListener("pageshow", () => report(true));
   window.addEventListener("popstate", () => report(true));
   document.addEventListener("visibilitychange", () => { if (!document.hidden) report(true); });
@@ -68,14 +70,14 @@
     const button = document.createElement("button");
     button.type = "button";
     button.hidden = true;
-    button.textContent = "강의 영상 다운로드";
+    button.textContent = "선택한 영상 다운로드";
     button.addEventListener("click", async event => {
       if (!event.isTrusted || button.disabled) return;
       button.disabled = true;
       let value;
       try { value = await send("start", { ticket: button.dataset.ticket }); } catch { /* extension reloaded */ }
       button.textContent = value?.ok ? "다운로드 요청됨" : "확장 프로그램에서 상태 확인";
-      setTimeout(() => { button.disabled = false; button.textContent = "강의 영상 다운로드"; }, 1800);
+      setTimeout(() => { button.disabled = false; button.textContent = "선택한 영상 다운로드"; }, 1800);
     });
     shadow.append(style, button);
     document.documentElement.append(container);

@@ -3,11 +3,15 @@ import { defaultFolder } from "./model.js";
 const element = id => document.getElementById(id);
 const send = (type, fields = {}) => chrome.runtime.sendMessage({ type, ...fields });
 const buttons = { start: element("download"), open: element("open") };
-let ticket;
+let view;
 let busy = false;
 let reading = false;
+let refreshQueued = false;
 let actualDefault;
+let previewKey = "";
+let filteredOverride;
 const rows = new Map();
+const candidateRows = new Map();
 
 function byteLabel(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return "—";
@@ -22,6 +26,13 @@ function timeLabel(seconds) {
   if (seconds < 60) return `${seconds}초`;
   if (seconds < 3600) return `${Math.floor(seconds / 60)}분 ${seconds % 60}초`;
   return `${Math.floor(seconds / 3600)}시간 ${Math.floor(seconds % 3600 / 60)}분`;
+}
+
+function clockLabel(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "확인 불가";
+  const rounded = Math.round(seconds);
+  return [Math.floor(rounded / 3600), Math.floor(rounded % 3600 / 60), rounded % 60]
+    .map(unit => String(unit).padStart(2, "0")).join(":");
 }
 
 function show(message = "", error = false) {
@@ -93,45 +104,163 @@ function renderJobs(jobs) {
   element("transfers").hidden = jobs.length === 0;
 }
 
-async function refresh() {
-  if (reading) return;
+const kindLabel = { loading: "로딩 영상", loadingGuess: "로딩 영상 추정", lecture: "실제 강의 영상 추정", unknown: "영상 종류 확인 불가" };
+
+function candidateRow(ticket) {
+  if (candidateRows.has(ticket)) return candidateRows.get(ticket);
+  const row = document.createElement("label");
+  row.className = "candidate";
+  const radio = document.createElement("input");
+  radio.type = "radio";
+  radio.name = "video";
+  radio.value = ticket;
+  radio.addEventListener("change", async () => {
+    if (!radio.checked) return;
+    busy = true;
+    buttons.start.disabled = true;
+    try {
+      const answer = await send("choose", { ticket, scope: view?.scope });
+      show(answer?.ok ? "" : answer?.error || "영상 선택을 저장하지 못했습니다.", !answer?.ok);
+    } catch { show("영상 선택을 저장하지 못했습니다.", true); }
+    finally { busy = false; await refresh(); }
+  });
+  const text = document.createElement("div");
+  const name = document.createElement("strong");
+  const recommendation = document.createElement("span");
+  recommendation.className = "recommendation";
+  recommendation.textContent = "추천";
+  const metrics = document.createElement("p");
+  const reason = document.createElement("p");
+  metrics.className = reason.className = "muted";
+  text.append(name, recommendation, metrics, reason);
+  row.append(radio, text);
+  const fields = { row, radio, name, recommendation, metrics, reason };
+  candidateRows.set(ticket, fields);
+  return fields;
+}
+
+function renderCandidates() {
+  const shown = filteredOverride ?? view.filteredDefault;
+  const ids = new Set(view.candidates.map(item => item.ticket));
+  for (const [id, item] of candidateRows) if (!ids.has(id)) { item.row.remove(); candidateRows.delete(id); }
+  let count = 0;
+  let hidden = 0;
+  for (const item of view.candidates) {
+    const filtered = item.reasons.length > 0;
+    const list = element(filtered ? "filtered" : "candidates");
+    const index = filtered ? hidden++ : count++;
+    const { row, radio, name, recommendation, metrics, reason } = candidateRow(item.ticket);
+    if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
+    radio.checked = view.selected === item.ticket;
+    radio.disabled = item.blocked;
+    name.textContent = item.name;
+    recommendation.hidden = view.recommended !== item.ticket;
+    const resolution = item.width && item.height ? `${item.width} × ${item.height}` : "해상도 확인 불가";
+    metrics.textContent = [clockLabel(item.duration), item.size ? byteLabel(item.size) : "용량 확인 불가", resolution,
+      kindLabel[item.kind]].join(" · ");
+    const reasons = item.reasons.map(key => ({ loading: kindLabel[item.kind],
+      duration: `재생 시간 ${item.duration.toLocaleString("ko-KR", { maximumFractionDigits: 2 })}초`,
+      size: `파일 용량 ${byteLabel(item.size)}` })[key]);
+    if (item.blocked) reasons.push("다운로드 제한");
+    if (item.running) reasons.push("다운로드 중");
+    reason.textContent = reasons.join(" · ");
+    reason.hidden = reasons.length === 0;
+  }
+  element("counts").textContent = `전체 ${view.candidates.length}개 · 필터 통과 ${count}개 · 필터링 ${hidden}개`;
+  element("filterToggle").hidden = hidden === 0;
+  element("showFiltered").checked = shown;
+  element("filtered").hidden = !shown || hidden === 0;
+  const policy = view.policy;
+  element("filterPolicy").textContent = policy.enabled ? `${policy.seconds}초 이하 또는 ${policy.megabytes} MB 이하 제외${policy.excludeLoading ? " · 로딩 영상 제외" : ""}`
+    : "영상 필터링 꺼짐";
+  return count;
+}
+
+function updatePreview(force) {
+  const folder = element("folder");
+  if (!view.destination) {
+    previewKey = "";
+    folder.textContent = actualDefault || defaultFolder;
+    return;
+  }
+  const completed = view.jobs.find(job => job.status === "completed")?.id || "";
+  const key = JSON.stringify([view.scope, view.destination, completed]);
+  if (!force && key === previewKey) return;
+  previewKey = key;
+  folder.textContent = "확인 중";
+  send("preview", { scope: view.scope }).then(reply => {
+    if (previewKey !== key) return;
+    folder.textContent = reply?.file || reply?.folder || reply?.error || "확인 불가";
+  }).catch(() => { if (previewKey === key) folder.textContent = "확인 불가"; });
+}
+
+async function refresh(force = false) {
+  if (reading) { refreshQueued ||= force; return; }
   reading = true;
   try {
-    const view = await send("state");
-    if (!view || view.error) throw new Error();
-    ticket = view.ticket;
+    const next = await send("state", { refresh: force });
+    if (!next || next.error) throw new Error();
+    if (next.scope !== view?.scope || next.filteredDefault !== view?.filteredDefault) filteredOverride = undefined;
+    view = next;
+    const visibleCount = renderCandidates();
+    const selected = view.candidates.find(item => item.ticket === view.selected);
     const badge = element("detection");
-    badge.textContent = view.blocked ? "다운로드 제한" : view.detected ? "영상 감지됨" : view.supported ? "영상 대기 중" : "지원 사이트 아님";
-    badge.dataset.status = view.blocked ? "blocked" : view.detected ? "ready" : "waiting";
-    element("course").textContent = view.course || (view.supported ? "과목명 확인 중" : "중앙대학교 e-Class");
+    badge.textContent = selected?.blocked ? "다운로드 제한" : selected ? "영상 선택됨" : visibleCount
+      ? "영상 후보 감지됨" : view.supported ? "강의 영상 감지 대기" : "지원 사이트 아님";
+    badge.dataset.status = selected?.blocked ? "blocked" : selected ? "ready" : "waiting";
+    element("course").textContent = [view.course, view.week].filter(Boolean).join(" · ") ||
+      (view.supported ? "과목명 확인 중" : "중앙대학교 e-Class");
     element("title").textContent = view.title || (view.supported ? "강의 제목 확인 중" : "강의 탭을 열어 주세요");
     const hint = element("hint");
-    hint.textContent = !view.supported ? "중앙대 e-Class 강의 탭에서 영상을 감지합니다." : view.blocked
-      ? "이 플레이어에서 다운로드 제한을 표시하고 있습니다." : !view.detected
-      ? "강의 영상을 재생하면 다운로드 주소를 감지합니다." : !view.title
-      ? "제목을 찾지 못하면 날짜와 시각으로 파일 이름을 지정합니다." : "다운로드가 허용된 강의만 저장하세요.";
-    element("size").textContent = view.size ? byteLabel(view.size) : "확인되지 않음";
-    element("folder").textContent = view.folder || actualDefault || defaultFolder;
-    element("courseFolder").textContent = view.course || "";
-    element("courseFolder").hidden = element("courseFolderLabel").hidden = !view.courseFolders || !view.course;
-    buttons.start.disabled = busy || !view.detected || view.blocked || view.running;
+    hint.textContent = !view.supported ? "중앙대 e-Class 강의 탭을 열어 주세요." : selected?.blocked
+      ? "플레이어가 이 영상의 다운로드를 제한합니다." : !selected && !visibleCount
+      ? "강의 영상을 재생하면 후보가 추가됩니다." : !selected ? "저장할 영상을 선택하세요."
+      : selected.reasons.length ? "선택한 영상은 현재 필터 기준에 해당합니다." : "다운로드가 허용된 강의만 저장하세요.";
+    element("lectureDuration").textContent = clockLabel(view.duration);
+    element("selection").textContent = selected?.name || "선택 안 됨";
+    updatePreview(force);
+    buttons.start.disabled = busy || !selected || selected.blocked || selected.running;
     renderJobs(view.jobs);
   } catch {
     buttons.start.disabled = true;
     show("현재 탭의 상태를 불러오지 못했습니다.", true);
   } finally {
     reading = false;
+    if (refreshQueued) { refreshQueued = false; void refresh(true); }
   }
 }
 
+function confirmDuplicate(result) {
+  const dialog = element("duplicateDialog");
+  element("duplicateFile").textContent = result.file;
+  dialog.returnValue = "cancel";
+  return new Promise(resolve => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "rename"), { once: true });
+    dialog.showModal();
+  });
+}
+
 buttons.start.addEventListener("click", async () => {
+  const ticket = view?.selected;
+  if (busy || !ticket) return;
   busy = true;
-  await action(buttons.start, "start", { ticket });
-  busy = false;
-  await refresh();
+  buttons.start.disabled = true;
+  show();
+  try {
+    let result = await send("start", { ticket });
+    if (result?.needsConfirmation) {
+      if (!(await confirmDuplicate(result))) return;
+      result = await send("start", { ticket, approvedPath: result.original });
+    }
+    if (!result?.ok) show(result?.error || "다운로드를 시작하지 못했습니다. 선택한 영상과 경로를 다시 확인하세요.", true);
+  } catch { show("다운로드를 시작하지 못했습니다.", true); }
+  finally { busy = false; await refresh(true); }
 });
 buttons.open.addEventListener("click", () => action(buttons.open, "openFolder"));
 element("settings").addEventListener("click", () => chrome.runtime.openOptionsPage());
+element("refresh").addEventListener("click", () => refresh(true));
+element("showFiltered").addEventListener("change", event => { filteredOverride = event.target.checked; renderCandidates(); });
+chrome.storage.onChanged.addListener((changes, area) => { if (area === "local" && changes.settings) refresh(true); });
 send("ping").then(value => { actualDefault = value?.folder; }).catch(() => {});
 refresh();
-setInterval(refresh, 850);
+setInterval(refresh, 650);

@@ -19,10 +19,23 @@
       <h2 id="title">강의 확인 중</h2>
       <p id="hint" class="muted">현재 탭에서 영상 요청을 확인하고 있습니다.</p>
     </section>
+    <section class="media" aria-labelledby="mediaTitle">
+      <div class="section-top">
+        <h2 id="mediaTitle">감지된 영상</h2>
+        <button id="refresh" class="plain" type="button">목록 새로고침</button>
+      </div>
+      <p id="counts" class="muted">확인 중</p>
+      <p id="filterPolicy" class="muted"></p>
+      <label id="filterToggle" class="check" hidden><input id="showFiltered" type="checkbox"> 필터링된 영상 보기</label>
+      <div class="media-scroll" role="radiogroup" aria-labelledby="mediaTitle">
+        <div id="candidates"></div>
+        <div id="filtered" hidden></div>
+      </div>
+    </section>
     <dl class="details">
-      <dt>영상 용량</dt><dd id="size">—</dd>
-      <dt>저장 경로</dt><dd id="folder">—</dd>
-      <dt id="courseFolderLabel" hidden>과목 폴더</dt><dd id="courseFolder" hidden></dd>
+      <dt>홈페이지 재생 시간</dt><dd id="lectureDuration">확인 중</dd>
+      <dt>선택한 영상</dt><dd id="selection">—</dd>
+      <dt>저장 경로</dt><dd id="folder">확인 중</dd>
     </dl>
     <p id="message" class="message" role="status" hidden></p>
     <div class="actions">
@@ -34,5 +47,16 @@
       <div id="jobs"></div>
     </section>
   </main>
+  <dialog id="duplicateDialog" aria-labelledby="duplicateTitle">
+    <form method="dialog">
+      <h2 id="duplicateTitle">같은 이름의 파일이 있습니다</h2>
+      <p>번호를 붙여 아래 경로에 저장할까요?</p>
+      <p id="duplicateFile" class="path"></p>
+      <div class="actions">
+        <button class="secondary" value="cancel" autofocus>취소</button>
+        <button class="primary" value="rename">번호를 붙여 저장</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

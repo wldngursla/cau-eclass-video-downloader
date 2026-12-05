@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -52,6 +52,13 @@ function launch(args) {
   } };
 }
 
+function padVideo(video, size) {
+  const box = Buffer.alloc(size - video.length);
+  box.writeUInt32BE(box.length);
+  box.write("free", 4, "ascii");
+  return Buffer.concat([video, box]);
+}
+
 async function poll(read, accept, label) {
   let value;
   const deadline = Date.now() + 6500;
@@ -70,6 +77,12 @@ test("Chrome MV3 fixture and installed Native Messaging host", {
   let browser;
   let server;
   try {
+    const [short, long] = await Promise.all(["short", "lecture"].map(name => readFile(new URL(`fixtures/${name}.mp4`, import.meta.url))));
+    const videos = new Map([
+      ["/preloader.mp4", padVideo(short, 671950)], ["/short-big.mp4", padVideo(short, 2000000)],
+      ["/small-lecture.mp4", padVideo(long, 800000)], ["/browser-media/screen.mp4", padVideo(long, 1800000)],
+    ]);
+    const lectureTitle = "EC_03_20_ENERGY-COENERGY";
     const certificate = spawnSync(openssl, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
       "-subj", "/CN=eclass3.cau.ac.kr", "-keyout", "fixture.key", "-out", "fixture.crt"], { cwd: dir, windowsHide: true });
     assert.equal(certificate.status, 0, certificate.stderr.toString());
@@ -81,15 +94,32 @@ test("Chrome MV3 fixture and installed Native Messaging host", {
       const filename = new URL(request.url, "https://fixture.invalid").pathname;
       if (filename === "/lecture") {
         response.setHeader("Content-Type", "text/html; charset=utf-8");
-        response.end(`<main><p class="course-name">에너지변환공학</p><h1>강의 영상</h1><iframe src="${iframeOrigin}/player"></iframe></main>`);
+        response.end(`<main><nav id="breadcrumbs" aria-label="탐색 경로"><ol><li>에너지변환공학 03분반</li><li>모듈</li>
+          <li>9주차</li><li aria-current="page">${lectureTitle}</li></ol></nav>
+          <h1>강의 영상</h1><time class="lecture-duration" datetime="PT1M3S">01:03</time><iframe src="${iframeOrigin}/player"></iframe></main>`);
       } else if (filename === "/player" || filename === "/other-player") {
         response.setHeader("Content-Type", "text/html; charset=utf-8");
         response.end(`<main><header><h2>${filename === "/player" ? "EM_CH0_00_INTRO" : "EM_CH0_03_INTRO_ENERGY CONVER AND ELECTRIC MACHINE"}</h2></header>
           <video></video></main><script>window.media = file => fetch('/' + file, { headers: { Range: 'bytes=0-19' }, cache: 'no-store' }).then(r => r.arrayBuffer()).then(() => true);</script>`);
       } else if (filename.endsWith(".mp4")) {
         if (filename === "/delayed.mp4") await delay(800);
-        response.writeHead(206, { "Content-Type": "video/mp4", "Content-Length": 20, "Content-Range": "bytes 0-19/50000" });
-        response.end(Buffer.alloc(20));
+        const video = videos.get(filename);
+        if (!video) {
+          response.writeHead(206, { "Content-Type": "video/mp4", "Content-Length": 20,
+            "Content-Range": filename === "/unknown.mp4" ? "bytes 0-19/*" : "bytes 0-19/3000000" });
+          response.end(Buffer.alloc(20));
+          return;
+        }
+        const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range || "");
+        if (!range) {
+          response.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": video.length }).end(video);
+          return;
+        }
+        const from = Number(range[1]);
+        const to = Math.min(range[2] ? Number(range[2]) : video.length - 1, video.length - 1);
+        const part = video.subarray(from, to + 1);
+        response.writeHead(206, { "Content-Type": "video/mp4", "Content-Length": part.length,
+          "Content-Range": `bytes ${from}-${to}/${video.length}`, "Accept-Ranges": "bytes" }).end(part);
       } else {
         response.setHeader("Content-Type", "text/html; charset=utf-8");
         response.end("<h1>다른 페이지</h1>");
@@ -101,9 +131,9 @@ test("Chrome MV3 fixture and installed Native Messaging host", {
     iframeOrigin = "https://ocs.cau.ac.kr";
     const outside = "https://outside.example";
     const resolver = [site, iframeOrigin, outside].map(url => `MAP ${new URL(url).hostname} 127.0.0.1:${mediaPort}`).join(",");
-    browser = launch([`--user-data-dir=${path.join(dir, "profile")}`, `--ignore-certificate-errors-spki-list=${spki}`,
-      `--host-resolver-rules=${resolver}`]);
-    const send = browser.send;
+    const args = [`--user-data-dir=${path.join(dir, "profile")}`, `--ignore-certificate-errors-spki-list=${spki}`, `--host-resolver-rules=${resolver}`];
+    browser = launch(args);
+    let send = browser.send;
     const loaded = await send("Extensions.loadUnpacked", { path: path.resolve("extension") });
     assert.equal(loaded.id, id);
 
@@ -118,13 +148,19 @@ test("Chrome MV3 fixture and installed Native Messaging host", {
       return evaluate;
     }
 
-    const { targetId: controls } = await send("Target.createTarget", { url: `chrome-extension://${id}/popup.html` });
-    const evaluate = await attach(controls);
-    await poll(() => evaluate("location.protocol"), value => value === "chrome-extension:", "extension popup");
+    async function extensionPage(name) {
+      const { targetId } = await send("Target.createTarget", { url: `chrome-extension://${id}/${name}.html` });
+      const evaluate = await attach(targetId);
+      await poll(() => evaluate("location.protocol"), value => value === "chrome-extension:", name);
+      return { targetId, evaluate };
+    }
+
+    let controls = await extensionPage("popup");
+    let evaluate = controls.evaluate;
     const query = (type, fields = {}) => evaluate(`chrome.runtime.sendMessage(${JSON.stringify({ type, ...fields })})`);
     const ping = await query("ping");
     assert.equal(ping.ok, true, JSON.stringify(ping));
-    assert.match(ping.folder, /Downloads\\E-Class$/);
+    assert.equal(ping.protocol, 2);
     const folder = await query("validateFolder", { folder: path.join(dir, "강의 폴더") });
     assert.equal(folder.ok, true);
 
@@ -137,42 +173,144 @@ test("Chrome MV3 fixture and installed Native Messaging host", {
     const { executionContextId } = await onPage.cdp("Page.createIsolatedWorld", { frameId: frame.id, worldName: "fixture" });
     const onPlayer = expression => onPage(expression, executionContextId);
     await onPlayer("globalThis.media = file => fetch('/' + file, { headers: { Range: 'bytes=0-19' }, cache: 'no-store' }).then(r => r.arrayBuffer()).then(() => true)");
-    await poll(() => query("state"), value => value?.title === "EM_CH0_00_INTRO" && value.course === "에너지변환공학", "live DOM title and subject");
-    await onPlayer("media('preloader.mp4')");
-    assert.equal((await query("state")).detected, false);
-    await onPlayer("media('speaker.mp4')");
-    const alternate = await poll(() => query("state"), value => value.detected, "alternate MP4");
-    await onPlayer("document.querySelector('video').src = '/browser-media/screen.mp4'; true");
-    const screen = await poll(() => query("state"), value => value.ticket && value.ticket !== alternate.ticket, "screen.mp4 priority");
-    assert.equal(screen.size, 50000);
-    await onPlayer("Promise.all([media('browser-media/screen.mp4'), media('browser-media/screen.mp4'), media('speaker.mp4')])");
-    assert.equal((await query("state")).ticket, screen.ticket);
-    await poll(() => evaluate("document.getElementById('title').textContent"), title => title === "EM_CH0_00_INTRO", "popup title");
+    await onPlayer(`globalThis.video = file => new Promise((resolve, reject) => {
+      const node = document.createElement('video');
+      node.preload = 'metadata';
+      node.dataset.fixture = file;
+      node.addEventListener('loadedmetadata', () => resolve(node.duration), { once: true });
+      node.addEventListener('error', () => reject(Error('fixture could not load ' + file)), { once: true });
+      document.body.append(node);
+      node.src = '/' + file;
+    })`);
+    const lectureState = await poll(() => query("state", { refresh: true }), value =>
+      value?.title === lectureTitle && value.course === "에너지변환공학" && value.week === "9주차", "breadcrumb title, subject and week");
+    assert.equal(lectureState.duration, 63);
+    const byName = (state, filename) => state.candidates.find(item => item.name === filename);
+    assert.equal(await onPlayer("video('preloader.mp4')"), 4);
+    const loaderOnly = await poll(() => query("state"), value => byName(value, "preloader.mp4")?.duration === 4, "loading metadata");
+    assert.equal(byName(loaderOnly, "preloader.mp4").size, 671950);
+    assert.deepEqual(byName(loaderOnly, "preloader.mp4").reasons, ["loading", "duration", "size"]);
+    assert.equal(loaderOnly.selected, undefined);
+    await poll(() => evaluate("document.querySelector('#download').disabled && document.querySelector('#candidates').children.length === 0"), Boolean, "loader stays hidden");
 
-    await onPlayer("document.querySelector('video').setAttribute('controlslist', 'nodownload')");
-    await poll(() => query("state"), value => value.blocked, "player download restriction");
-    assert.equal((await query("start", { ticket: screen.ticket })).ok, false);
+    await onPlayer("media('unknown.mp4')");
+    const unknown = await poll(() => query("state"), value => byName(value, "unknown.mp4"), "missing metadata");
+    assert.deepEqual(byName(unknown, "unknown.mp4").reasons, []);
+    assert.equal(byName(unknown, "unknown.mp4").duration, 0);
+    assert.equal(byName(unknown, "unknown.mp4").size, 0);
+    assert.equal(await onPlayer("video('browser-media/screen.mp4')"), 63);
+    const lectures = await poll(() => query("state"), value => value.selected && byName(value, "screen.mp4")?.ticket === value.selected, "actual lecture recommendation");
+    const screen = byName(lectures, "screen.mp4");
+    assert.equal(screen.size, 1800000);
+    assert.equal(screen.duration, 63);
+    assert.deepEqual([screen.width, screen.height], [32, 24]);
+    const preview = await query("preview", { scope: lectures.scope });
+    assert.equal(preview.file, path.join(ping.folder, "에너지변환공학", "9주차", lectureTitle + ".mp4"));
+    await onPlayer("Promise.all([media('browser-media/screen.mp4'), media('browser-media/screen.mp4')])");
+    assert.equal((await query("state")).candidates.filter(item => item.ticket === screen.ticket).length, 1);
+    await poll(() => evaluate("document.getElementById('title').textContent"), title => title === lectureTitle, "popup title");
+    assert.equal(await evaluate("document.querySelector('#lectureDuration').textContent"), "00:01:03");
+
+    await onPlayer("video('small-lecture.mp4')");
+    const small = await poll(() => query("state"), value => byName(value, "small-lecture.mp4")?.duration === 63, "small real lecture");
+    assert.deepEqual(byName(small, "small-lecture.mp4").reasons, ["size"]);
+    await evaluate("document.querySelector('#showFiltered').click()");
+    const smallTicket = byName(small, "small-lecture.mp4").ticket;
+    await poll(() => evaluate(`!!document.querySelector('#filtered input[value="${smallTicket}"]')`), Boolean, "filtered candidate shown");
+    await evaluate(`document.querySelector('#filtered input[value="${smallTicket}"]').click()`);
+    await poll(() => query("state"), value => value.selected === smallTicket, "manual radio choice");
+    const preexisting = path.join(folder.folder, "에너지변환공학", "9주차", `${lectureTitle}.mp4`);
+    await mkdir(path.dirname(preexisting), { recursive: true });
+    await writeFile(preexisting, "previous loading file");
+    await evaluate(`chrome.storage.local.set({ settings: { folderMode: 'custom', folder: ${JSON.stringify(folder.folder)} } })`);
+    await poll(() => evaluate("document.querySelector('#folder').textContent"), value => value.endsWith(`${lectureTitle} (2).mp4`), "numbered path preview");
+    await evaluate("document.querySelector('#download').click()");
+    await poll(() => evaluate("document.querySelector('#duplicateDialog').open"), Boolean, "duplicate confirmation dialog");
+    assert.equal(await evaluate("document.querySelector('#duplicateFile').textContent"), path.join(path.dirname(preexisting), `${lectureTitle} (2).mp4`));
+    await evaluate("document.querySelector('#duplicateDialog button[value=cancel]').click()");
+    assert.equal(await readFile(preexisting, "utf8"), "previous loading file");
+    assert.equal((await query("state")).jobs.length, 0);
+    await onPlayer("media('short-big.mp4')");
+    const beforeMetadata = await poll(() => query("state"), value => byName(value, "short-big.mp4")?.size === 2000000, "short clip before metadata");
+    assert.deepEqual(byName(beforeMetadata, "short-big.mp4").reasons, []);
+    await send("Target.closeTarget", { targetId: controls.targetId });
+    await send("Target.activateTarget", { targetId: lecture });
+    await onPlayer("video('short-big.mp4')");
+    await onPlayer("media('speaker.mp4')");
+    await delay(150);
+    controls = await extensionPage("popup");
+    evaluate = controls.evaluate;
+    await send("Target.activateTarget", { targetId: lecture });
+    const reopened = await poll(() => query("state"), value => byName(value, "short-big.mp4")?.duration === 4 &&
+      byName(value, "speaker.mp4"), "detected while popup was closed");
+    assert.ok(byName(reopened, "short-big.mp4").reasons.includes("duration"));
+    assert.ok(!byName(reopened, "short-big.mp4").reasons.includes("size"));
+    assert.equal(reopened.selected, smallTicket);
+    await evaluate("document.querySelector('#refresh').click()");
+    await poll(() => evaluate("document.querySelector('#selection').textContent"), name => name === "small-lecture.mp4", "manual refresh preserves selection");
+
+    const options = (await extensionPage("options")).evaluate;
+    await send("Target.activateTarget", { targetId: lecture });
+    assert.equal(await options("const value = document.querySelector('#minimumSeconds'); value.value = '-1'; !value.checkValidity()"), true);
+    async function saveOptions(fields) {
+      await options(`for (const [key, value] of Object.entries(${JSON.stringify(fields)})) {
+        const node = document.getElementById(key);
+        if (typeof value === 'boolean') node.checked = value;
+        else node.value = value;
+        node.dispatchEvent(new Event('input', { bubbles: true }));
+      } document.getElementById('saveSettings').click()`);
+      await poll(() => options("document.querySelector('#saveMessage').textContent"), text => text === "설정을 저장했습니다.", "save settings form");
+    }
+    await saveOptions({ minimumSeconds: 10, minimumMegabytes: 5, stripSection: false, maxConcurrent: 2 });
+    const updated = await poll(() => query("state"), value => byName(value, "screen.mp4")?.reasons.includes("size"), "settings reapply to known candidates");
+    assert.equal(updated.selected, smallTicket);
+    assert.equal(updated.course, "에너지변환공학 03분반");
+    await saveOptions({ filterVideos: false, showFiltered: true, folderMode: "custom", folder: folder.folder });
+    const unfiltered = await poll(() => query("state"), value => !value.policy.enabled, "all candidates visible after disabling filters");
+    assert.ok(unfiltered.candidates.every(item => item.reasons.length === 0));
+    await onPlayer("document.querySelector('[data-fixture=\"small-lecture.mp4\"]').setAttribute('controlslist', 'nodownload')");
+    await poll(() => query("state"), value => byName(value, "small-lecture.mp4")?.blocked, "restriction survives filters disabled");
+    assert.match((await query("start", { ticket: smallTicket })).error, /다운로드 제한/);
 
     const { targetId: another } = await send("Target.createTarget", { url: outside + "/lecture" });
     await send("Target.activateTarget", { targetId: another });
-    await poll(() => query("state"), value => !value.supported && !value.detected, "unrelated site");
+    await poll(() => query("state"), value => !value.supported && value.candidates.length === 0, "unrelated site");
     await onPlayer("media('another/screen.mp4')");
     await send("Target.activateTarget", { targetId: lecture });
-    assert.equal((await query("state")).ticket, screen.ticket);
+    assert.equal((await query("state")).candidates.length, unfiltered.candidates.length);
     await onPlayer("void media('delayed.mp4'); true");
     await delay(80);
     await onPage("history.pushState({}, '', '/same-document-lecture')");
     await onPlayer("media('browser-media/screen.mp4')");
     await delay(1000);
     const afterRoute = await query("state");
-    assert.equal(afterRoute.detected, false, JSON.stringify(await evaluate("chrome.storage.session.get()")));
+    assert.ok(afterRoute.candidates.every(item => item.kind === "loading"), JSON.stringify(afterRoute.candidates));
+    assert.equal(afterRoute.selected, undefined);
     await onPlayer("media('screen.mp4')");
-    await poll(() => query("state"), value => value.detected && value.ticket !== screen.ticket, "new media after top-level route change");
+    await poll(() => query("state"), value => byName(value, "screen.mp4")?.ticket !== screen.ticket && byName(value, "screen.mp4"), "new media after top-level route change");
     await onPage("document.querySelector('iframe').src='https://ocs.cau.ac.kr/other-player'");
-    await poll(() => query("state"), value => !value.detected && value.title?.includes("EM_CH0_03"), "iframe navigation invalidates previous video");
+    await poll(() => query("state"), value => value.candidates.length === 0, "iframe navigation invalidates previous video");
     await onPage("history.pushState({}, '', '/next-lecture')");
-    await poll(() => query("state"), value => !value.detected, "top-level route switch");
+    await poll(() => query("state"), value => value.candidates.length === 0, "top-level route switch");
     assert.equal((await query("start", { ticket: screen.ticket })).ok, false);
+
+    await browser.close();
+    browser = launch(args);
+    send = browser.send;
+    await send("Extensions.loadUnpacked", { path: path.resolve("extension") });
+    const restarted = (await extensionPage("options")).evaluate;
+    const read = () => restarted("chrome.storage.local.get('settings').then(value => value.settings)");
+    const persisted = await read();
+    assert.equal(persisted.folder, folder.folder);
+    assert.equal(persisted.filterVideos, false);
+    assert.equal(persisted.minimumSeconds, 10);
+    assert.equal(persisted.minimumMegabytes, 5);
+    assert.equal(persisted.maxConcurrent, 2);
+    await restarted("document.querySelector('#restoreDefaults').click()");
+    const restored = await poll(read, settings => settings.folderMode === "default" && settings.filterVideos, "restored defaults persist");
+    assert.equal(restored.minimumSeconds, 5);
+    assert.equal(restored.minimumMegabytes, 1);
+    assert.equal(restored.duplicates, "confirm");
   } finally {
     await browser?.close();
     server?.closeAllConnections();

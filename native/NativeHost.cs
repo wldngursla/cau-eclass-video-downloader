@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -13,6 +14,7 @@ using System.Web.Script.Serialization;
 internal static class NativeHost
 {
     private const int MaxMessage = 64 * 1024;
+    private const int ProtocolVersion = 2;
     private const string Referer = "https://ocs.cau.ac.kr/";
     private static readonly Stream Input = Console.OpenStandardInput();
     private static readonly Stream Output = Console.OpenStandardOutput();
@@ -21,6 +23,10 @@ internal static class NativeHost
     private static readonly string Curl = Path.Combine(Environment.SystemDirectory, "curl.exe");
     private static readonly Regex InvalidName = new Regex("[<>:\"/\\\\|?*\\x00-\\x1f]");
     private static readonly Regex DeviceName = new Regex(@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Guid VideosFolder = new Guid("18989B1D-99B5-455B-841C-AB7C74E4DDFC");
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHGetKnownFolderPath(ref Guid folderId, uint flags, IntPtr token, out IntPtr path);
 
     private static void Main()
     {
@@ -35,10 +41,14 @@ internal static class NativeHost
                     switch (StringValue(message, "type"))
                     {
                         case "ping":
-                            Send(new { ok = File.Exists(Curl), error = File.Exists(Curl) ? null : "Windows curl.exe를 찾지 못했습니다.", folder = DefaultFolder() });
+                            Reply(() => new { ok = File.Exists(Curl), protocol = ProtocolVersion,
+                                error = File.Exists(Curl) ? null : "Windows curl.exe를 찾지 못했습니다.", folder = DefaultFolder() });
                             break;
                         case "validateFolder":
-                            Reply(() => new { ok = true, folder = ResolveFolder(StringValue(message, "folder"), "") });
+                            Reply(() => new { ok = true, protocol = ProtocolVersion, folder = ResolveFolder(StringValue(message, "folder")) });
+                            break;
+                        case "preview":
+                            Reply(() => Preview(message));
                             break;
                         case "openFolder":
                             Reply(() => OpenFolder(message));
@@ -72,7 +82,7 @@ internal static class NativeHost
 
     private static object OpenFolder(Dictionary<string, object> message)
     {
-        var folder = ResolveFolder(StringValue(message, "folder"), StringValue(message, "course"));
+        var folder = DestinationFolder(message);
         Directory.CreateDirectory(folder);
         var explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
         using (Process.Start(new ProcessStartInfo(explorer, "\"" + folder.TrimEnd('\\') + "\\.\"")
@@ -146,19 +156,63 @@ internal static class NativeHost
 
     private static string DefaultFolder()
     {
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "E-Class");
+        var id = VideosFolder;
+        IntPtr path;
+        int result = SHGetKnownFolderPath(ref id, 0x4000, IntPtr.Zero, out path); // KF_FLAG_DONT_VERIFY
+        try
+        {
+            string registered = result == 0 ? Marshal.PtrToStringUni(path) : null;
+            return String.IsNullOrWhiteSpace(registered)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Videos") : registered;
+        }
+        finally { Marshal.FreeCoTaskMem(path); }
     }
 
-    private static string ResolveFolder(string raw, string course)
+    private static string ResolveFolder(string raw)
     {
-        string folder = raw.Trim();
-        if (folder.Length == 0) folder = DefaultFolder();
-        folder = Environment.ExpandEnvironmentVariables(folder);
-        if (!Regex.IsMatch(folder, @"^[a-zA-Z]:[\\/]") || folder.Substring(2).IndexOfAny(new[] { '"', '<', '>', '|', ':', '?', '*' }) >= 0)
-            throw new RequestError("저장 경로를 C:\\영상 같은 드라이브 절대 경로로 입력하세요.");
-        folder = Path.GetFullPath(folder);
-        if (!String.IsNullOrWhiteSpace(course)) folder = Path.Combine(folder, SafeName(course, "과목", 50));
+        if (String.IsNullOrWhiteSpace(raw)) return Path.GetFullPath(DefaultFolder());
+        string folder = Environment.ExpandEnvironmentVariables(raw.Trim());
+        if (!Regex.IsMatch(folder, @"^(?:[a-zA-Z]:[\\/]|\\\\[^\\/]+\\[^\\/]+)") ||
+            folder.Substring(2).IndexOfAny(new[] { '"', '<', '>', '|', ':', '?', '*' }) >= 0)
+            throw new RequestError("저장 경로를 C:\\영상 같은 Windows 절대 경로로 입력하세요.");
+        return Path.GetFullPath(folder);
+    }
+
+    private static bool Flag(Dictionary<string, object> message, string key)
+    {
+        object value;
+        return message.TryGetValue(key, out value) && value is bool && (bool)value;
+    }
+
+    private static string DestinationFolder(Dictionary<string, object> message)
+    {
+        string folder = ResolveFolder(StringValue(message, "folder"));
+        string course = StringValue(message, "course");
+        if (Flag(message, "courseFolders") || (!message.ContainsKey("courseFolders") && !String.IsNullOrWhiteSpace(course)))
+            folder = Path.Combine(folder, SafeName(course, "과목 미확인", 50));
+        if (Flag(message, "weekFolders"))
+            folder = Path.Combine(folder, SafeName(StringValue(message, "week"), "기타", 20));
+        if (folder.Length > 205) throw new RequestError("저장 경로가 너무 깁니다. 더 짧은 폴더를 선택하세요.");
         return folder;
+    }
+
+    private static string FileTitle(string title, string folder)
+    {
+        title = title.Trim();
+        if (title.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) title = title.Substring(0, title.Length - 4);
+        return SafeName(title, "강의 영상", Math.Min(135, 242 - folder.Length));
+    }
+
+    private static object Preview(Dictionary<string, object> message)
+    {
+        string folder = DestinationFolder(message);
+        string title = StringValue(message, "title");
+        if (title.Length == 0) return new { ok = true, protocol = ProtocolVersion, folder };
+        string name = FileTitle(title, folder);
+        string original = CandidatePath(folder, name, 1);
+        bool collision = Exists(original);
+        string file = collision && StringValue(message, "duplicates") != "skip" ? AvailablePath(folder, name) : original;
+        return new { ok = true, protocol = ProtocolVersion, folder, file, original, collision };
     }
 
     private static string SafeName(string raw, string fallback, int limit)
@@ -200,7 +254,12 @@ internal static class NativeHost
             }
             if (rawUrl.Length > 12000 || !Uri.TryCreate(rawUrl, UriKind.Absolute, out url) || !Allowed(url, hosts))
                 throw new RequestError("허용된 HTTPS 영상 서버의 주소가 필요합니다.");
-            var folder = ResolveFolder(StringValue(request, "folder"), StringValue(request, "course"));
+            var folder = DestinationFolder(request);
+            var title = FileTitle(StringValue(request, "title"), folder);
+            string duplicates = StringValue(request, "duplicates");
+            bool allowRename = duplicates == "rename" || (duplicates == "confirm" && Flag(request, "duplicateApproved")) || !request.ContainsKey("duplicates");
+            string original = CandidatePath(folder, title, 1);
+            if (!allowRename && Exists(original)) throw DuplicateError(duplicates);
             string staging = Path.Combine(folder, ".eclass-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(staging);
             temporaryFolder = staging;
@@ -230,11 +289,7 @@ internal static class NativeHost
             if (!LooksLikeMp4(part))
                 throw new RequestError("응답이 MP4 파일이 아닙니다. 로그인 상태와 다운로드 허용 여부를 확인하세요.");
             stop.ThrowIfCancellationRequested();
-            string title = StringValue(request, "title").Trim();
-            if (title.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) title = title.Substring(0, title.Length - 4);
-            int titleLimit = Math.Min(135, 242 - folder.Length);
-            if (titleLimit < 1) throw new RequestError("저장 경로가 너무 깁니다. 더 짧은 폴더를 선택하세요.");
-            var file = SaveWithoutOverwrite(part, folder, SafeName(title, "강의 영상", titleLimit));
+            var file = SaveWithoutOverwrite(part, folder, title, allowRename, duplicates);
             result = new { type = "result", status = "completed", file, bytes = length, total = length };
         }
         catch (OperationCanceledException) { result = new { type = "result", status = "cancelled" }; }
@@ -380,14 +435,44 @@ internal static class NativeHost
         return false;
     }
 
-    private static string SaveWithoutOverwrite(string part, string folder, string name)
+    private static bool Exists(string path)
+    {
+        return File.Exists(path) || Directory.Exists(path);
+    }
+
+    private static string CandidatePath(string folder, string name, int copy)
+    {
+        string suffix = copy == 1 ? "" : " (" + copy.ToString(CultureInfo.InvariantCulture) + ")";
+        return Path.Combine(folder, name + suffix + ".mp4");
+    }
+
+    private static string AvailablePath(string folder, string name)
     {
         for (int copy = 1; copy < 10000; copy++)
         {
-            string suffix = copy == 1 ? "" : " (" + copy.ToString(CultureInfo.InvariantCulture) + ")";
-            string path = Path.Combine(folder, name + suffix + ".mp4");
+            string path = CandidatePath(folder, name, copy);
+            if (!Exists(path)) return path;
+        }
+        throw new RequestError("같은 이름의 파일이 너무 많습니다.");
+    }
+
+    private static RequestError DuplicateError(string mode)
+    {
+        return new RequestError(mode == "skip" ? "같은 이름의 파일이 있어 다운로드를 건너뛰었습니다."
+            : "같은 이름의 파일이 있습니다. 번호를 붙여 저장하려면 다운로드를 다시 누르고 확인하세요.");
+    }
+
+    private static string SaveWithoutOverwrite(string part, string folder, string name, bool allowRename, string mode)
+    {
+        for (int copy = 1; copy < 10000; copy++)
+        {
+            string path = CandidatePath(folder, name, copy);
             try { File.Move(part, path); return path; }
-            catch (IOException) { if (!File.Exists(path) && !Directory.Exists(path)) throw; }
+            catch (IOException)
+            {
+                if (!Exists(path)) throw;
+                if (!allowRename) throw DuplicateError(mode);
+            }
         }
         throw new RequestError("같은 이름의 파일이 너무 많습니다.");
     }
